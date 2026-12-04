@@ -74,6 +74,7 @@ export class BoilStreamSnapshotConsumer {
       ioTimeoutMs: 30000, maxEventChars: 24 * 1024 * 1024, ...options,
     };
     const o = this.#options;
+    if (o.serverTiming !== undefined && typeof o.serverTiming !== 'boolean') fail('invalid_limits');
     if (!Number.isSafeInteger(o.maxRetries) || o.maxRetries < 0 || o.maxRetries > 100 ||
         !positive(o.retryMinMs, 60000) || !positive(o.retryMaxMs, 60000) || o.retryMinMs > o.retryMaxMs ||
         !positive(o.ioTimeoutMs, 300000) || !positive(o.maxEventChars, 24 * 1024 * 1024)) fail('invalid_limits');
@@ -159,6 +160,7 @@ export class BoilStreamSnapshotConsumer {
       if (typeof token !== 'string' || !/^(?:[A-Fa-f0-9]{64}|[A-Fa-f0-9]{128})$/.test(token)) fail('invalid_credential');
       const headers = { Accept: 'text/event-stream', Authorization: `Bearer ${token}` };
       if (this.#cursor !== undefined) headers['Last-Event-ID'] = this.#cursor;
+      if (o.serverTiming) headers['X-BoilStream-Timing'] = '1';
       response = await io(() => this.#fetch(this.#url, {
         method: 'GET', headers, signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
       }), controller, o.ioTimeoutMs);
@@ -171,7 +173,7 @@ export class BoilStreamSnapshotConsumer {
       if (response.headers.get('x-boilstream-sse-version') !== '2' ||
           response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream' || !response.body) fail('protocol_mismatch');
       reader = response.body.getReader();
-      let stage = 'schema';
+      let stage = 'schema', timing;
       const initial = this.#cursor === undefined;
       if (initial) {
         this.#provisional = true;
@@ -207,6 +209,23 @@ export class BoilStreamSnapshotConsumer {
               if (id !== undefined || data !== '') fail('invalid_control');
               continue;
             }
+            if (kind === 'timing') {
+              if (!o.serverTiming || stage !== 'live' || timing || id !== undefined || data.length > 24 * 1024) fail('invalid_timing');
+              try { timing = JSON.parse(data); } catch { fail('invalid_timing'); }
+              if (timing?.version !== 1 || !cursorValid(timing.cursor) || !Array.isArray(timing.samples) ||
+                  timing.samples.length === 0 || timing.samples.length > 64) fail('invalid_timing');
+              let end = 0;
+              for (const sample of timing.samples) {
+                if (!sample || !['row_start', 'rows', 'ingress_to_publication_us', 'publication_to_enqueue_us']
+                    .every(key => Number.isSafeInteger(sample[key]) && sample[key] >= 0) ||
+                    sample.rows === 0 || sample.row_start < end ||
+                    !Number.isSafeInteger(sample.row_start + sample.rows) ||
+                    !Number.isSafeInteger(sample.ingress_to_publication_us + sample.publication_to_enqueue_us)) fail('invalid_timing');
+                end = sample.row_start + sample.rows;
+              }
+              continue;
+            }
+            if (timing && kind !== 'batch') fail('invalid_timing');
             if (kind === 'snapshot-complete') {
               if (stage !== 'snapshot' || !cursorValid(id) || data !== '{}') fail('invalid_snapshot');
               await this.#callback('onSnapshotComplete', id, { signal: this.#controller.signal });
@@ -234,7 +253,9 @@ export class BoilStreamSnapshotConsumer {
               if (JSON.stringify(table.schema.fields) !== JSON.stringify(this.#schema.fields)) fail('schema_mismatch');
               if (kind === 'snapshot') await this.#callback('onSnapshot', table, { signal: this.#controller.signal });
               else {
-                await this.#callback('onBatch', table, id, { signal: this.#controller.signal });
+                if (timing && (timing.cursor !== id || timing.samples.some(sample => sample.row_start + sample.rows > table.numRows))) fail('invalid_timing');
+                await this.#callback('onBatch', table, id, { signal: this.#controller.signal, serverTiming: timing?.samples });
+                timing = undefined;
                 this.#cursor = id;
                 this.#progress++;
               }

@@ -47,6 +47,72 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(s.requests.length, 0);
   });
 } else {
+  const samples = [{row_start:0, rows:2, ingress_to_publication_us:12500, publication_to_enqueue_us:750},
+    {row_start:2, rows:1, ingress_to_publication_us:1000, publication_to_enqueue_us:750}];
+  const timing = (overrides = {}) => event('timing', JSON.stringify({version:1,cursor:'r1.timed',samples,...overrides}));
+
+  test('opt-in timing is associated with its batch and cannot commit ahead of the application', {timeout:5000}, async t => {
+    const entered = deferred(), release = deferred(), contexts = [];
+    const s = await server(t, (_req,res) => { headers(res); res.end(initial + timing() + event('batch',ipc,'r1.timed') + event('batch',ipc,'r1.untimed')); });
+    const c = new BoilStreamSnapshotConsumer(s.url, defaults({serverTiming:true,
+      onBatch: async (_table,id,context) => {
+        contexts.push(context.serverTiming);
+        if (id === 'r1.timed') { entered.resolve(); await release.promise; } else c.close();
+      },
+    }));
+    t.after(() => c.close());
+    const running = c.run(); await entered.promise;
+    assert.equal(c.cursor,'r1.base'); assert.deepEqual(contexts,[samples]);
+    release.resolve(); await running;
+    assert.deepEqual(contexts,[samples,undefined]); assert.equal(c.cursor,'r1.untimed');
+    assert.equal(s.requests[0].headers['x-boilstream-timing'],'1');
+  });
+
+  test('disconnect between timing and data resumes from applied cursor without stale metadata', {timeout:5000}, async t => {
+    const s = await server(t, (_req,res,n) => {
+      headers(res); res.end(n === 1 ? initial + timing() : event('schema',schema,'r1.base') + event('batch',ipc,'r1.timed'));
+    });
+    const c = new BoilStreamSnapshotConsumer(s.url, defaults({serverTiming:true,
+      onBatch: (_table,_id,context) => { assert.equal(context.serverTiming,undefined); c.close(); },
+    }));
+    await c.run();
+    assert.deepEqual(s.requests.map(r => r.headers['last-event-id']),[undefined,'r1.base']);
+    assert.equal(c.cursor,'r1.timed');
+  });
+
+  for (const [label, frame, enabled = true] of [
+    ['unsolicited',timing(),false],
+    ['wrong cursor',timing({cursor:'r1.wrong'})],
+    ['overlap',timing({samples:[samples[0],{...samples[1],row_start:1}]})],
+    ['out of range',timing({samples:[{...samples[0],rows:4}]})],
+    ['negative',timing({samples:[{...samples[0],publication_to_enqueue_us:-1}]})],
+    ['zero rows',timing({samples:[{...samples[0],rows:0}]})],
+    ['unsafe sum',timing({samples:[{...samples[0],ingress_to_publication_us:Number.MAX_SAFE_INTEGER}]})],
+    ['too many samples',timing({samples:Array(65).fill(samples[0])})],
+    ['oversized',event('timing',' '.repeat(24*1024+1))],
+    ['malformed JSON',event('timing','{')],
+    ['unexpected id',event('timing',JSON.stringify({version:1,cursor:'r1.timed',samples}),'r1.timed')],
+    ['duplicate',timing()+timing()],
+  ]) {
+    test(`invalid timing ${label} fails closed before applying data`, {timeout:5000}, async t => {
+      const s = await server(t, (_req,res) => { headers(res); res.end(initial + frame + event('batch',ipc,'r1.timed')); });
+      const c = new BoilStreamSnapshotConsumer(s.url, defaults({serverTiming:enabled,
+        onBatch: () => assert.fail('invalid timing delivered'),
+      }));
+      await assert.rejects(c.run(),{code:'invalid_timing'});
+      assert.equal(c.cursor,undefined); assert.equal(s.requests.length,1);
+      if (!enabled) assert.equal(s.requests[0].headers['x-boilstream-timing'],undefined);
+    });
+  }
+
+  test('timing opt-in accepts older servers without diagnostics', {timeout:5000}, async t => {
+    const s = await server(t, (_req,res) => { headers(res); res.end(initial + event('batch',ipc,'r1.old')); });
+    const c = new BoilStreamSnapshotConsumer(s.url, defaults({serverTiming:true,
+      onBatch: (_table,_id,context) => { assert.equal(context.serverTiming,undefined); c.close(); },
+    }));
+    await c.run(); assert.equal(c.cursor,'r1.old');
+  });
+
   test('snapshot activation and live resume wait for async app commits over real TLS', { timeout: 5000 }, async t => {
     const completing = deferred(), commit = deferred(), applying = deferred(), applied = deferred();
     const staged = [], active = [], callbacks = [];

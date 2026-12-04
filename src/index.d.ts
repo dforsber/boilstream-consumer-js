@@ -27,18 +27,28 @@ export declare class BoilStreamConsumer {
 }
 export declare function decodeArrowIPC(base64Data: string, options?: ExtractionOptions): Table;
 
+/** Opt-in live measurements on one server clock; absent for historical replay. */
+export interface ServerTimingSample {
+  row_start: number;
+  rows: number;
+  ingress_to_publication_us: number;
+  publication_to_enqueue_us: number;
+}
+
 /** Experimental v2 client; requires a server explicitly advertising SSE v2. */
 export interface SnapshotConsumerOptions {
   getToken: (context: { signal: AbortSignal; unauthorized: boolean }) => string | Promise<string>;
   /** Must correspond to already committed application state, never provisional rows. */
   cursor?: ReplayCursor;
+  /** Request live arrival/publication/SSE-enqueue diagnostics; older servers may omit them. */
+  serverTiming?: boolean;
   onSnapshotStart: (context: { signal: AbortSignal }) => void | Promise<void>;
   onSnapshot: (table: Table, context: { signal: AbortSignal }) => void | Promise<void>;
   /** Atomically activate the staged state and persist this cursor. */
   onSnapshotComplete: (cursor: ReplayCursor, context: { signal: AbortSignal }) => void | Promise<void>;
   onSnapshotDiscard: () => void | Promise<void>;
   /** Apply effects and persist cursor together; retries can redeliver unapplied data. */
-  onBatch: (table: Table, cursor: ReplayCursor, context: { signal: AbortSignal }) => void | Promise<void>;
+  onBatch: (table: Table, cursor: ReplayCursor, context: { signal: AbortSignal; serverTiming?: ServerTimingSample[] }) => void | Promise<void>;
   /** Invalidate on authority/protocol/application failure, not transport retry exhaustion. */
   onRefreshRequired: (details: RefreshRequired) => void | Promise<void>;
   onSchema?: (schema: Schema, cursor: ReplayCursor | undefined) => void | Promise<void>;

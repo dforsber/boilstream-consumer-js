@@ -20,12 +20,17 @@ new BoilStreamConsumer("https://example.invalid", {
 
 import { BoilStreamSnapshotConsumer, StreamError, type SnapshotConsumerOptions } from "boilstream-consumer";
 const snapshotOptions: SnapshotConsumerOptions = {
+  serverTiming: true,
   getToken: async ({ signal, unauthorized }) => { void [signal.aborted, unauthorized]; return "a".repeat(64); },
   onSnapshotStart: async ({ signal }) => { void signal; },
   onSnapshot: async (table, { signal }) => { const rows: number = table.numRows; void [rows, signal]; },
   onSnapshotComplete: async (cursor, { signal }) => { const exact: string = cursor; void [exact, signal]; },
   onSnapshotDiscard: async () => {},
-  onBatch: async (table, cursor, { signal }) => { void [table.numRows, cursor, signal]; },
+  onBatch: async (table, cursor, { signal, serverTiming }) => {
+    const duration: number | undefined = serverTiming?.[0].ingress_to_publication_us;
+    const start: number | undefined = serverTiming?.[0].row_start;
+    void [table.numRows, cursor, signal, duration, start];
+  },
   onRefreshRequired: async ({ reason }) => { const refresh: "refresh_required" = reason; void refresh; },
   onSchema: async (schema, cursor) => { const exact: string | undefined = cursor; void [schema.fields, exact]; },
 };

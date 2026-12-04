@@ -324,3 +324,27 @@ a loopback proxy with verified server TLS. Set `SERVER_URL`, matching `STREAM_TO
 and `INGEST_TOKEN` for a quiet fixture topic, and `NODE_EXTRA_CA_CERTS` for a private
 CA. It writes three fixture rows. `npm test` remains a legacy EventSource smoke;
 neither command replaces `make test-sse-browser` in the server repository.
+
+### Optional live server timing
+
+Set `serverTiming: true` on `BoilStreamSnapshotConsumer` to request
+`X-BoilStream-Timing: 1`. A timing-enabled producer must also set that header on
+its HTTP Arrow ingestion request. The `onBatch(table, cursor, context)` callback
+then receives optional `context.serverTiming` samples, each containing
+`row_start`, `rows`, `ingress_to_publication_us`, and `publication_to_enqueue_us`.
+Row offsets index the decoded batch, including gaps for untimed producer groups.
+Durations use one owning server's monotonic clock: HTTP arrival to committed
+publication, then to the SSE output queue. They exclude subsequent socket/network
+and browser time. They are diagnostic measurements, not authority or durable data.
+
+The opt-in wire extension is an `event: timing` with **no SSE id**, immediately
+preceding its live `batch` in the same server queue item. Its JSON is
+`{"version":1,"cursor":"r1.…","samples":[…]}`. The SDK validates the matching cursor,
+nonoverlapping row ranges, safe nonnegative integer durations, at most 64 samples
+and at most 24 KiB of JSON. It never advances a cursor for a diagnostic event.
+Pending diagnostics are discarded on reconnect; batch application must finish
+before its cursor commits. Malformed diagnostics fail closed.
+
+Without opt-in the server sends the unchanged v2 stream. Older servers, historical
+replay, untimed producers and batches exceeding diagnostic limits omit timing;
+`context.serverTiming` is then undefined. No additional polling is performed.
