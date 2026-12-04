@@ -39,7 +39,7 @@ export interface SnapshotConsumerOptions {
   onSnapshotDiscard: () => void | Promise<void>;
   /** Apply effects and persist cursor together; retries can redeliver unapplied data. */
   onBatch: (table: Table, cursor: ReplayCursor, context: { signal: AbortSignal }) => void | Promise<void>;
-  /** Discard/invalidate the previously active state on terminal failure. */
+  /** Invalidate on authority/protocol/application failure, not transport retry exhaustion. */
   onRefreshRequired: (details: RefreshRequired) => void | Promise<void>;
   onSchema?: (schema: Schema, cursor: ReplayCursor | undefined) => void | Promise<void>;
   arrowOptions?: ExtractionOptions;
@@ -58,7 +58,7 @@ export declare class BoilStreamSnapshotConsumer {
   constructor(url: string, options: SnapshotConsumerOptions);
   get cursor(): ReplayCursor | undefined;
   get schema(): Schema | null;
-  /** Single use. Resolves on close, rejects with StreamError on terminal failure. */
+  /** Single use. retry_exhausted preserves the cursor and matching committed view for a new consumer. */
   run(): Promise<void>;
   /** Aborts network I/O; run waits for the current application callback to settle. */
   close(): void;

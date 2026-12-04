@@ -113,10 +113,12 @@ export class BoilStreamSnapshotConsumer {
           if (!(error instanceof Retry)) throw error;
           await this.#discard();
           if (this.#progress !== before) failures = 0;
-          if (++failures > this.#options.maxRetries) fail('retry_exhausted');
           unauthorized = error.unauthorized;
           authFailures = unauthorized ? authFailures + 1 : 0;
           if (authFailures > 1) fail('authentication_failed');
+          if (++failures > this.#options.maxRetries) {
+            fail(unauthorized ? 'authentication_failed' : 'retry_exhausted');
+          }
           const cap = Math.min(this.#options.retryMaxMs, this.#options.retryMinMs * 2 ** Math.min(failures - 1, 16));
           const jitter = this.#options.retryMinMs + Math.random() * (cap - this.#options.retryMinMs);
           await delay(Math.min(this.#options.retryMaxMs, Math.max(jitter, error.delay)), this.#controller.signal);
@@ -124,8 +126,15 @@ export class BoilStreamSnapshotConsumer {
       }
     } catch (error) {
       this.close();
-      // Terminal failure invalidates the application state. Never hand the
-      // caller a reusable cursor for that invalidated generation.
+      // Transport exhaustion says nothing about the validity of applied data.
+      // Every Retry already discarded provisional staging. A new consumer may
+      // resume this cursor only alongside the matching committed application view.
+      if (error instanceof StreamError && error.code === 'retry_exhausted') {
+        if (this.#cursor === undefined) this.#schema = null;
+        throw error;
+      }
+      // Authority, protocol and application failures invalidate the generation.
+      // Never hand the caller a reusable cursor for possibly partial app effects.
       this.#cursor = undefined;
       this.#schema = null;
       try { await this.#discard(); }

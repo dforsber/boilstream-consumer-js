@@ -289,6 +289,80 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     assert.deepEqual(s.requests.map(r => r.headers['last-event-id']), ['r1.old', 'r1.old']);
   });
 
+  for (const interruption of ['eof', '503']) {
+    test(`${interruption} retry exhaustion retains the applied view and resumes in a new consumer`, { timeout: 5000 }, async t => {
+      const active = [];
+      let snapshots = 0, refreshed = 0, discarded = 0, recovery = false;
+      const s = await server(t, (_req, res, n) => {
+        if (n > 1 && !recovery && interruption === '503') {
+          res.writeHead(503); res.end(); return;
+        }
+        headers(res);
+        res.end(n === 1 ? initial + event('batch', ipc, 'r1.applied')
+          : event('schema', schema, 'r1.applied') + (recovery
+            ? event('batch', ipc, 'r1.fresh')
+            : 'event: batch\nid: r1.incomplete\ndata: {'));
+      });
+      const options = defaults({
+        maxRetries: 1,
+        onSnapshotStart: () => { snapshots++; },
+        onSnapshot: rows => active.push(...rows.getChild('value')),
+        onBatch: rows => active.push(...rows.getChild('value')),
+        onSnapshotDiscard: () => { discarded++; },
+        onRefreshRequired: () => { refreshed++; active.length = 0; },
+      });
+      const c = new BoilStreamSnapshotConsumer(s.url, options);
+      await assert.rejects(c.run(), { code: 'retry_exhausted' });
+      assert.equal(c.cursor, 'r1.applied');
+      assert.ok(c.schema);
+      assert.deepEqual(active, [11, null, 11, 11, null, 11]);
+      assert.deepEqual([snapshots, discarded, refreshed], [1, 0, 0]);
+      assert.deepEqual(s.requests.map(r => r.headers['last-event-id']), [undefined, 'r1.applied']);
+      recovery = true;
+      const next = new BoilStreamSnapshotConsumer(s.url, {
+        ...options, cursor: c.cursor,
+        onBatch: rows => { active.push(...rows.getChild('value')); next.close(); },
+      });
+      await next.run();
+      assert.equal(next.cursor, 'r1.fresh');
+      assert.deepEqual(active, [11, null, 11, 11, null, 11, 11, null, 11]);
+      assert.deepEqual([snapshots, discarded, refreshed], [1, 0, 0]);
+      assert.equal(s.requests[2].headers['last-event-id'], 'r1.applied');
+    });
+  }
+
+  test('retry exhaustion discards provisional snapshots without declaring a replay gap', { timeout: 5000 }, async t => {
+    let staged = [], discarded = 0, refreshed = 0;
+    const s = await server(t, (_req, res) => {
+      headers(res); res.end(event('schema', schema) + event('snapshot', ipc));
+    });
+    const c = new BoilStreamSnapshotConsumer(s.url, defaults({
+      maxRetries: 1,
+      onSnapshot: rows => staged.push(...rows.getChild('value')),
+      onSnapshotDiscard: () => { discarded++; staged = []; },
+      onRefreshRequired: () => { refreshed++; },
+    }));
+    await assert.rejects(c.run(), { code: 'retry_exhausted' });
+    assert.equal(c.cursor, undefined);
+    assert.equal(c.schema, null);
+    assert.deepEqual(staged, []);
+    assert.deepEqual([discarded, refreshed, s.requests.length], [2, 0, 2]);
+  });
+
+  for (const maxRetries of [0, 1]) {
+    test(`401 at retry budget ${maxRetries} still invalidates retained state`, { timeout: 5000 }, async t => {
+      let refreshed = 0;
+      const s = await server(t, (_req, res) => { res.writeHead(401); res.end(); });
+      const c = new BoilStreamSnapshotConsumer(s.url, defaults({
+        cursor: 'r1.old', maxRetries, onRefreshRequired: () => { refreshed++; },
+      }));
+      await assert.rejects(c.run(), { code: 'authentication_failed' });
+      assert.equal(c.cursor, undefined);
+      assert.equal(refreshed, 1);
+      assert.equal(s.requests.length, maxRetries + 1);
+    });
+  }
+
   test('partial-frame limit terminates without buffering an unlimited data line', { timeout: 5000 }, async t => {
     const s = await server(t, (_req, res) => { headers(res); res.end('data: ' + 'x'.repeat(1024)); });
     const c = new BoilStreamSnapshotConsumer(s.url, defaults({ maxEventChars: 128 }));

@@ -239,6 +239,14 @@ code. Callbacks receive an abort signal and must settle cooperatively. A success
 in-flight commit is retained even if close was requested; later queued events are
 suppressed. Observe the `run()` promise and its `StreamError.code`.
 
+When transport retries run out, `run()` rejects with `retry_exhausted` and retains
+the last fully applied cursor. It does not call `onRefreshRequired`: keep the
+matching committed view and create a new consumer with that cursor when retrying.
+Incomplete snapshot staging is discarded; without a completed snapshot there is
+no reusable cursor. Authentication failures, server `refresh-required`, malformed
+data and application callback failures still invalidate the generation. Retry
+exhaustion alone is not evidence that the server has lost replay history.
+
 Tokens travel only in Authorization headers. The provider is called for each
 connection and receives `unauthorized: true` for one renewal attempt after 401.
 Keep renewed tokens in the provider's own session state. Two consecutive 401
