@@ -1,0 +1,176 @@
+// One ordinary native client process. The existing product parent owns actors,
+// the phase barrier, process supervision, resource samples and final shutdown.
+import assert from 'node:assert/strict';
+import { readFile, writeFile, rename } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { tableFromArrays, tableToIPC } from 'apache-arrow';
+import { BoilStreamSnapshotConsumer } from '../src/index.js';
+import { createHttp2Fetch } from '../src/native-h2.js';
+import { workload, rowIndices, distribution } from './soak-policy.mjs';
+
+let diagnose=async()=>{};
+async function main() {
+  const chunks = []; let bytes = 0;
+  for await (const chunk of process.stdin) {
+    bytes += chunk.length; assert.ok(bytes <= 65536); chunks.push(chunk);
+  }
+  const config = JSON.parse(Buffer.concat(chunks).toString('utf8')), plan = workload(config);
+  assert.ok(isAbsolute(config.directory));
+  assert.equal(Boolean(config.ingestToken), plan.index === 0);
+  assert.equal(config.allowedOrigins.length,1);
+  assert.equal(config.endpoint,config.allowedOrigins[0]+'/stream/v2');
+  assert.equal(config.ingestEndpoint,config.allowedOrigins[0]);
+  const file = name => join(config.directory, name);
+  const read = async name => JSON.parse(await readFile(file(name), 'utf8'));
+  const write = async (name, value) => {
+    await writeFile(file(name+'.tmp'), JSON.stringify(value), { mode:0o600 });
+    await rename(file(name+'.tmp'), file(name));
+  };
+  const pool = createHttp2Fetch({ allowedOrigins:config.allowedOrigins, ca:await readFile(config.ca),stallTimeoutMs:plan.stallTimeoutMs });
+  const states = Array.from({length:plan.subscriptions}, () => ({
+    seen:new Uint8Array(plan.end), rows:0, ready:false, starts:0, reconnects:0,
+    opensAfterReady:0, pauses:0, slowAt:0, consumer:null, run:null,
+  }));
+  states.forEach((state,index)=>{state.slow=Boolean(plan.slowMs && index===states.length-1);});
+  diagnose=error=>write(`failure-${plan.index}.json`,{
+    stack:String(error.stack).split('\n').filter(line=>/^\s+at /.test(line)),
+    streams:states.map(state=>({opens:state.opensAfterReady,reconnects:state.reconnects,pauses:state.pauses})),
+  });
+  const delivery = [], slowDelivery = [], acknowledgements = [], sent = [];
+  let stopping=false, failure, phaseStart=0, issued=plan.start, accepted=0, maximumSessions=0, refreshes=0, discards=0;
+  const captureFailure = error => { failure ??= error; };
+  const check = () => { if (failure) throw failure; };
+  const apply = async (state, table, live) => {
+    const indices = rowIndices(table.toArray(),state.seen,live ? plan.end : plan.start);
+    const timing = live && indices.length ? await read('producer.json') : [];
+    const now = Date.now();
+    const batches = new Set();
+    for (const index of indices) {
+      state.seen[index] = 1; state.rows++;
+      if (live) batches.add(Math.floor((index-plan.start)/plan.size));
+    }
+    for (const batch of batches) {
+      assert.ok(batch >= 0 && Number.isFinite(timing[batch]) && timing[batch] <= now);
+      (state.slow?slowDelivery:delivery).push(now-timing[batch]);
+    }
+  };
+  function start(state, index, cursor) {
+    state.starts++;
+    const consumer = new BoilStreamSnapshotConsumer(config.endpoint, {
+      cursor, ownerRouting:{allowedOrigins:config.allowedOrigins},
+      fetch: async (url, options) => {
+        if (new URL(url).pathname === '/stream/v2' && state.ready) state.opensAfterReady++;
+        return pool.fetch(url,options);
+      },
+      getToken: ({unauthorized}) => { assert.equal(unauthorized,false); return config.token; },
+      ioTimeoutMs:30000,
+      onSnapshotStart() { assert.equal(state.ready,false); assert.equal(state.rows,0); },
+      onSnapshot: table => apply(state,table,false),
+      onSnapshotComplete() { assert.equal(state.rows,plan.start); state.ready=true; },
+      onSnapshotDiscard() { discards++; },
+      onRefreshRequired() { refreshes++; },
+      async onBatch(table) {
+        if (plan.slowMs && index === plan.subscriptions-1 && Date.now() >= state.slowAt) {
+          state.pauses++; state.slowAt=Date.now()+plan.slowEveryMs;
+          await sleep(plan.slowMs);
+        }
+        // Even a concurrent close waits for this callback to commit its view;
+        // run() then returns the cursor corresponding to these exact rows.
+        try { await apply(state,table,true); }
+        catch(error) { captureFailure(error); throw error; }
+      },
+    });
+    state.consumer=consumer;
+    state.run=consumer.run().then(() => {
+      if (!stopping && !state.restarting) throw new Error('unexplained stream closure');
+    }).catch(captureFailure);
+  }
+  let observation;
+  try {
+    for (const [index,state] of states.entries()) start(state,index);
+    const admittedDeadline=Date.now()+45000;
+    while (!states.every(state=>state.ready)) {
+      check(); assert.ok(Date.now()<admittedDeadline,'snapshot admission deadline'); await sleep(20);
+    }
+    await write(`ready-${plan.index}.json`,{ready:true,subscriptions:states.length});
+    let control;
+    do { check(); control=await read('control.json'); assert.equal(control.stop,false); await sleep(20); }
+    while (!control.start);
+    phaseStart=control.startedAt;
+    assert.ok(Number.isSafeInteger(phaseStart) && Date.now()-phaseStart<5000);
+    for (const state of states) state.slowAt=phaseStart+plan.slowEveryMs;
+    let nextReconnect=phaseStart+plan.reconnectMs;
+    const observe = async () => {
+      while (!stopping) {
+        check(); const stats=pool.stats(); maximumSessions=Math.max(maximumSessions,stats.sessions);
+        assert.ok(stats.sessions<=1 && stats.active<=plan.subscriptions+2 && stats.pending<=plan.subscriptions+2);
+        await write(`progress-${plan.index}.json`,{rows:states.map(s=>s.rows),accepted,issued,
+          sessions:stats.sessions,active:stats.active,pending:stats.pending});
+        if ((await read('control.json')).stop) throw new Error('parent stopped phase');
+        await sleep(200);
+      }
+    };
+    observation=observe().catch(captureFailure);
+    const reconnect = async () => {
+      // Avoid interrupting the deliberately stalled callback; other streams
+      // and the POST share this same pool throughout the targeted reconnect.
+      const state=states[0]; if (!state || (plan.slowMs && states.length===1)) return;
+      state.restarting=true; state.consumer.close(); await state.run; check();
+      const cursor=state.consumer.cursor; assert.match(cursor,/^r1\./);
+      state.reconnects++; start(state,0,cursor); state.restarting=false;
+    };
+    const deadline=phaseStart+plan.durationMs;
+    let batch=0;
+    while (Date.now()<deadline || (plan.index===0 && batch<plan.batches)) {
+      check();
+      if (Date.now()>=nextReconnect) { await reconnect(); nextReconnect=Date.now()+plan.reconnectMs; }
+      if (plan.index===0 && batch<plan.batches && Date.now()>=phaseStart+batch*plan.intervalMs) {
+        const sequence=BigInt64Array.from({length:plan.size},(_,i)=>BigInt(issued+i));
+        const table=tableFromArrays({worker:new BigInt64Array(plan.size),sequence,value:sequence.slice()});
+        const body=new Uint8Array(tableToIPC(table,'stream'));
+        sent.push(Date.now()); await write('producer.json',sent); issued+=plan.size;
+        // A missing/ambiguous acknowledgement terminates this phase. No POST retry.
+        const response=await pool.fetch(config.ingestEndpoint+'/ingest/'+config.ingestToken,
+          {method:'POST',headers:{'content-type':'application/vnd.apache.arrow.stream'},body});
+        assert.equal(response.status,200,'ingestion refused');
+        const ack=JSON.parse(await response.text());
+        assert.equal(ack.status,'success'); assert.equal(ack.rows,plan.size);
+        acknowledgements.push(Date.now()-sent.at(-1)); accepted+=plan.size; batch++;
+      }
+      assert.ok(Date.now()<deadline+60000,'producer deadline'); await sleep(10);
+    }
+    const drainDeadline=Date.now()+90000;
+    while (!states.every(state=>state.rows===plan.end)) {
+      check(); assert.ok(Date.now()<drainDeadline,'exact delivery deadline'); await sleep(20);
+    }
+    check(); stopping=true;
+    await observation;
+    for (const state of states) state.consumer.close();
+    await Promise.all(states.map(state=>state.run)); check();
+    for (const [index,state] of states.entries()) {
+      assert.equal(state.rows,plan.end); assert.ok(state.seen.every(value=>value===1));
+      const slow=plan.slowMs && index===states.length-1;
+      assert.ok(state.opensAfterReady>=state.reconnects);
+      assert.ok(state.opensAfterReady<=state.reconnects+(slow?state.pauses:0),'unexplained reconnect');
+    }
+    assert.equal(refreshes,0); assert.equal(discards,0);
+    await pool.close();
+    assert.deepEqual(pool.stats(),{origins:0,sessions:0,active:0,pending:0});
+    process.stdout.write(JSON.stringify({index:plan.index,subscriptions:states.length,start:plan.start,end:plan.end,
+      accepted,seconds:(Date.now()-phaseStart)/1000,maximumSessions,
+      reconnects:states.reduce((n,s)=>n+s.reconnects,0),pauses:states.reduce((n,s)=>n+s.pauses,0),
+      recoveries:states.reduce((n,s)=>n+s.opensAfterReady-s.reconnects,0),
+      acknowledgementMs:distribution(acknowledgements),deliveryMs:distribution(delivery),slowDeliveryMs:distribution(slowDelivery),
+      exact:true,disposed:true})+'\n');
+  } finally {
+    stopping=true; for (const state of states) state.consumer?.close();
+    await Promise.allSettled(states.map(state=>state.run));
+    await observation; await pool.close();
+  }
+}
+main().catch(async error=>{
+  await diagnose(error).catch(()=>{});
+  const code=typeof error.code==='string' && /^[a-z_]{1,64}$/.test(error.code)?error.code:'soak_failed';
+  process.stderr.write(code+'\n');process.exitCode=1;
+});

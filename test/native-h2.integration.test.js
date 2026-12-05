@@ -451,3 +451,82 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(refused.stderr,'application_failed\n');
   });
 }
+
+if (!process.env.SSE_TEST_UNTRUSTED) {
+  test('owned soak driver shares H2, checks exact rows and never retries ambiguous ingestion', { timeout:15000 }, async t => {
+    const { spawn } = await import('node:child_process');
+    const { mkdtemp, writeFile, readFile, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { setTimeout:sleep } = await import('node:timers/promises');
+    const { tableFromArrays, tableFromIPC, tableToIPC } = await import('apache-arrow');
+    const arrow = rows => tableFromArrays(Object.fromEntries(['worker','sequence','value'].map(
+      key=>[key,BigInt64Array.from(rows,row=>row[key])])));
+    const frame = (kind, table, cursor) => `event: ${kind}\n${cursor?`id: ${cursor}\n`:''}data: ${
+      table===null?'{}':Buffer.from(tableToIPC(table,'stream')).toString('base64')}\n\n`;
+    for (const fault of [null,'row','ack']) {
+      const directory=await mkdtemp(join(tmpdir(),'sse-soak-'));t.after(()=>rm(directory,{recursive:true,force:true}));
+      await writeFile(join(directory,'control.json'),JSON.stringify({start:false,stop:false}));
+      await writeFile(join(directory,'producer.json'),'[]');
+      const streams=new Set(),rows=[];let posts=0;
+      const f=await fixture(t,{handle(stream,headers){
+        if (headers[':path']==='/stream/v2/owner') {
+          stream.respond({':status':200,'content-type':'application/json'});
+          stream.end(JSON.stringify({protocol:'boilstream-http-stream-route-v1',endpoint:f.origin}));
+        } else if (headers[':method']==='POST') {
+          posts++;const chunks=[];stream.on('data',chunk=>chunks.push(chunk));
+          stream.on('end',()=>{
+            if (fault==='ack') { stream.respond({':status':421});stream.end('{}');return; }
+            const table=tableFromIPC(Buffer.concat(chunks));const incoming=table.toArray();
+            rows.push(...incoming);
+            const wire=fault==='row'?arrow(incoming.map(row=>({...row,value:999n}))):table;
+            for (const subscriber of streams) subscriber.write(frame('batch',wire,'r1.'+rows.length));
+            stream.respond({':status':200});stream.end(JSON.stringify({status:'success',rows:table.numRows}));
+          });
+        } else {
+          stream.respond({':status':200,'content-type':'text/event-stream','x-boilstream-sse-version':'2'});
+          const cursor=headers['last-event-id'];
+          stream.write(frame('schema',arrow([{worker:0n,sequence:0n,value:0n}]).slice(0,0),cursor));
+          if (!cursor) {
+            if (rows.length) stream.write(frame('snapshot',arrow(rows)));
+            stream.write(frame('snapshot-complete',null,'r1.'+rows.length));
+          } else {
+            const replay=rows.slice(Number(cursor.slice(3)));
+            if (replay.length) stream.write(frame('batch',arrow(replay),'r1.'+rows.length));
+          }
+          const heartbeat=setInterval(()=>stream.write('event: heartbeat\ndata: \n\n'),10);
+          streams.add(stream);stream.on('close',()=>{clearInterval(heartbeat);streams.delete(stream);});
+        }
+      }});
+      const child=spawn(process.execPath,['test/server.soak.mjs'],{stdio:['pipe','pipe','pipe']});
+      t.after(()=>child.kill());const out=[],errors=[];
+      child.stdout.on('data',chunk=>out.push(chunk));child.stderr.on('data',chunk=>errors.push(chunk));
+      const exited=once(child,'close');
+      child.stdin.end(JSON.stringify({index:0,subscriptions:2,start:0,batches:20,size:2,intervalMs:30,
+        reconnectMs:150,slowMs:100,slowEveryMs:200,stallTimeoutMs:50,directory,endpoint:f.origin+'/stream/v2',
+        allowedOrigins:[f.origin],ingestEndpoint:f.origin,ca:process.env.SSE_TEST_CERT,token,ingestToken:token}));
+      const readyDeadline=Date.now()+5000;
+      for (;;) {
+        try { await readFile(join(directory,'ready-0.json'));break; } catch(error) { if(error.code!=='ENOENT')throw error; }
+        assert.equal(child.exitCode,null,Buffer.concat(errors).toString());
+        assert.ok(Date.now()<readyDeadline);await sleep(10);
+      }
+      await writeFile(join(directory,'control.json'),JSON.stringify({start:true,stop:false,startedAt:Date.now()}));
+      const [code]=await exited;
+      const stdout=Buffer.concat(out).toString(),stderr=Buffer.concat(errors).toString();
+      assert.ok(!stdout.includes(token)&&!stderr.includes(token));
+      if (fault) {
+        assert.equal(code,1);assert.equal(stdout,'');assert.ok(posts>=1);
+        if(fault==='ack')assert.equal(posts,1);
+      } else {
+        const diagnostic=await readFile(join(directory,'failure-0.json'),'utf8').catch(()=> '');
+        assert.equal(code,0,stderr+diagnostic);const result=JSON.parse(stdout);
+        assert.equal(result.end,40);assert.equal(result.accepted,40);assert.equal(posts,20);
+        assert.equal(result.exact,true);assert.equal(result.disposed,true);
+        assert.ok(result.reconnects>0 && result.pauses>0 && result.recoveries>0);
+        assert.equal(f.connections,1);assert.equal(result.maximumSessions,1);
+        assert.ok(result.deliveryMs.count>0 && result.slowDeliveryMs.count>0);
+      }
+    }
+  });
+}
