@@ -363,3 +363,36 @@ invalidating the applied cursor. A 401 permits one credential refresh at the sam
 endpoint; 403 stops. Discovery bodies are limited to 4 KiB and one I/O deadline.
 Cancellation disposes response bodies, including fetch responses that arrive late.
 This adds no SSE framing or cursor format and makes no browser TCP-count guarantee.
+
+### Native shared HTTP/2 transport
+
+```js
+import { createHttp2Fetch } from 'boilstream-consumer/native';
+
+const transport = createHttp2Fetch({ allowedOrigins: ['https://owner.example'] });
+// Pass this same transport.fetch to every snapshot consumer and ingestion request.
+// Each consumer keeps its own credential, applied view, cursor and cancellation.
+// await transport.fetch('https://owner.example/ingest/<token>', { method: 'POST', body: arrowBytes });
+// await transport.close() during logout/process shutdown.
+```
+
+One pool has one immutable TLS configuration and one accepting connection per
+canonical origin. GOAWAY may temporarily retain one draining connection beside
+its replacement. Credentials never select a pool entry. TLS verification stays
+enabled; `ca` selects a private trust store when needed. This native entry has no
+HTTP/1 fallback, redirect following, or automatic request replay.
+
+Defaults bound each origin to 64 retained responses, with one slot reserved for
+finite discovery/ingestion; the pool holds at most 8 origins and 64 pending
+requests (8 MiB of queued byte bodies). Queue/connection/response-header setup
+has a 10-second deadline; idle sessions and unread bodies expire after 30 seconds.
+Bodies retain admission until consumed or cancelled, even after END_STREAM.
+Peer SETTINGS also apply: a limit of zero admits nothing; one permits finite
+requests but cannot accommodate a subscription plus the finite reserve.
+
+The fetch subset accepts string/URL input, GET/POST/OPTIONS, headers, AbortSignal,
+and POST strings, byte arrays, ArrayBuffer or byte ReadableStream bodies, up to
+64 MiB total. It omits credentials, rejects redirects and unsupported options,
+and requests identity encoding. Consume or cancel every response body. Call
+`close()` to cancel requests, close sessions and await transport cleanup;
+`stats()` reports resource counts without credentials or URLs.

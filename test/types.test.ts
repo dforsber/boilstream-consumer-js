@@ -46,3 +46,9 @@ new BoilStreamSnapshotConsumer("https://example.invalid/stream/v2", { getToken: 
 const trustedOrigins: readonly string[] = ['https://owner.example'];
 const routing: import('../src/index.js').SnapshotConsumerOptions['ownerRouting'] = { allowedOrigins: trustedOrigins };
 void routing;
+
+import { createHttp2Fetch } from 'boilstream-consumer/native';
+const nativeTransport = createHttp2Fetch({ allowedOrigins: trustedOrigins });
+const nativeFetch: typeof globalThis.fetch = nativeTransport.fetch;
+void nativeFetch;
+void nativeTransport.close();

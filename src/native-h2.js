@@ -1,0 +1,306 @@
+import { connect, constants, sensitiveHeaders } from 'node:http2';
+import { Readable } from 'node:stream';
+import { canonicalHttpsOrigin, trustedOwnerOrigin } from './stream-routing.js';
+import { nextRequest } from './native-h2-policy.js';
+
+export class Http2TransportError extends Error {
+  constructor(code) { super(`BoilStream HTTP/2 transport: ${code}`); this.name = 'Http2TransportError'; this.code = code; }
+}
+const failure = code => new Http2TransportError(code);
+const abortError = () => new DOMException('HTTP/2 request aborted', 'AbortError');
+const cancelReader = reader => { try { reader?.cancel().catch(() => {}); } catch {} };
+const defaults = Object.freeze({ maxOrigins: 8, maxStreams: 64, finiteReserve: 1, maxPending: 64,
+  maxPendingBytes: 8 * 1024 * 1024, maxBodyBytes: 64 * 1024 * 1024,
+  requestTimeoutMs: 10000, idleTimeoutMs: 30000, stallTimeoutMs: 30000 });
+
+/** One pool instance owns one TLS configuration. No redirects or request retries. */
+export function createHttp2Fetch(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) throw failure('invalid_options');
+  const limits = { ...defaults };
+  for (const [key, value] of Object.entries(options)) {
+    if (key === 'ca' || key === 'allowedOrigins') continue;
+    if (!Object.hasOwn(defaults, key) || !Number.isSafeInteger(value) || value <= 0 || value > 1024 * 1024 * 1024) throw failure('invalid_options');
+    limits[key] = value;
+  }
+  if (limits.maxOrigins > 64 || limits.maxStreams > 4096 || limits.finiteReserve >= limits.maxStreams ||
+      limits.maxPending > 65536 || limits.requestTimeoutMs > 300000 || limits.stallTimeoutMs > 300000 ||
+      limits.idleTimeoutMs > 300000) throw failure('invalid_options');
+  if (!Array.isArray(options.allowedOrigins) || options.allowedOrigins.length === 0 || options.allowedOrigins.length > 64) throw failure('invalid_options');
+  const trusted = new Set(options.allowedOrigins.map(value => {
+    const origin = canonicalHttpsOrigin(value); if (!origin) throw failure('invalid_origin'); return origin;
+  }));
+  const copyCa = value => {
+    if (value === undefined || typeof value === 'string') return value;
+    if (value instanceof Uint8Array) return Buffer.from(value);
+    if (Array.isArray(value)) return value.map(copyCa);
+    throw failure('invalid_options');
+  };
+  const ca = copyCa(options.ca);
+  const origins = new Map(), sessions = new Set();
+  let closed = false, pendingBytes = 0;
+  const stats = () => ({ origins: origins.size, sessions: sessions.size,
+    active: [...origins.values()].reduce((sum, entry) => sum + entry.active, 0),
+    pending: [...origins.values()].reduce((sum, entry) => sum + entry.queue.length, 0) });
+
+  function removeQueued(entry, task) {
+    const index = entry.queue.indexOf(task);
+    if (index >= 0) { entry.queue.splice(index, 1); pendingBytes -= task.bytes; }
+  }
+  function rejectQueued(entry, error) {
+    for (const task of [...entry.queue]) task.cancel(error);
+  }
+  function idle(entry) {
+    clearTimeout(entry.idle);
+    if (closed || entry.active || entry.queue.length || origins.get(entry.origin) !== entry) return;
+    entry.idle = setTimeout(() => {
+      if (entry.active || entry.queue.length) return;
+      origins.delete(entry.origin);
+      for (const holder of entry.sessions) holder.session.destroy();
+    }, limits.idleTimeoutMs);
+    entry.idle.unref();
+  }
+  function newSession(entry) {
+    // At most an accepting and a draining connection per origin, and a global
+    // cap that also includes idle connections currently being evicted.
+    if (entry.sessions.size >= 2 || sessions.size >= limits.maxOrigins * 2) return null;
+    let session;
+    try {
+      session = connect(entry.origin, { ca, rejectUnauthorized: true, maxSessionMemory: 16,
+        settings: { enablePush: false, initialWindowSize: 65535, maxHeaderListSize: 16384 } });
+    } catch { rejectQueued(entry, failure('connection_failed')); return null; }
+    let resolveClosed;
+    const holder = { session, active: 0, live: 0, peerLimit: undefined, connected: false, draining: false,
+      tasks: new Set(), closed: new Promise(resolve => { resolveClosed = resolve; }) };
+    entry.current = holder; entry.sessions.add(holder); sessions.add(holder);
+    const timer = setTimeout(() => session.destroy(failure('connection_timeout')), limits.requestTimeoutMs);
+    session.on('connect', () => {
+      if (!session.encrypted || session.alpnProtocol !== 'h2') { session.destroy(failure('h2_required')); return; }
+      holder.connected = true; clearTimeout(timer); pump(entry);
+    });
+    session.on('remoteSettings', settings => { holder.peerLimit = settings.maxConcurrentStreams; pump(entry); });
+    session.on('stream', stream => stream.close(constants.NGHTTP2_CANCEL));
+    session.on('goaway', () => {
+      holder.draining = true;
+      if (entry.current === holder) entry.current = null;
+      // Already-admitted requests are never replayed. Only unopened queue
+      // entries may take the replacement connection.
+      pump(entry);
+    });
+    session.on('error', () => {
+      if (entry.current === holder) rejectQueued(entry, failure('connection_failed'));
+      for (const task of holder.tasks) task.cancel(failure('connection_failed'));
+    });
+    session.on('close', () => {
+      clearTimeout(timer); sessions.delete(holder); entry.sessions.delete(holder);
+      if (entry.current === holder) {
+        entry.current = null;
+        rejectQueued(entry, failure('connection_closed'));
+      }
+      resolveClosed();
+      if (!closed && origins.get(entry.origin) === entry) { pump(entry); idle(entry); }
+    });
+    return holder;
+  }
+  function pump(entry) {
+    if (closed || origins.get(entry.origin) !== entry || !entry.queue.length) return;
+    let holder = entry.current;
+    if (!holder) holder = newSession(entry);
+    if (!holder?.connected || holder.draining || holder.session.closed || holder.session.destroyed) return;
+    for (;;) {
+      const index = nextRequest(entry.queue, { peerLimit: holder.peerLimit, active: holder.active,
+        live: holder.live, originActive: entry.active, originLive: entry.live }, limits);
+      if (index < 0) break;
+      const task = entry.queue[index]; removeQueued(entry, task);
+      start(entry, holder, task);
+    }
+  }
+
+  function start(entry, holder, task) {
+    let stream;
+    try { stream = holder.session.request(task.headers, { endStream: task.body === null }); }
+    catch { task.cancel(failure('stream_refused')); return; }
+    holder.active++; entry.active++;
+    if (task.longLived) { holder.live++; entry.live++; }
+    holder.tasks.add(task);
+    let transportClosed = false, bodyDone = false, responded = false, failed = false, retired = false;
+    let reader, uploadReader, bodyController, stall;
+    const retire = () => {
+      if (retired || !bodyDone || !transportClosed) return;
+      retired = true; clearTimeout(stall); clearTimeout(task.timer);
+      task.signal?.removeEventListener('abort', task.aborted);
+      holder.tasks.delete(task); holder.active--; entry.active--;
+      if (task.longLived) { holder.live--; entry.live--; }
+      if (holder.draining && holder.active === 0) holder.session.close();
+      pump(entry); idle(entry);
+    };
+    const completeBody = () => { bodyDone = true; clearTimeout(stall); retire(); };
+    const resetStall = () => {
+      clearTimeout(stall);
+      if (!bodyDone) stall = setTimeout(() => task.cancel(failure('reader_stalled')), limits.stallTimeoutMs);
+    };
+    task.cancel = error => {
+      if (failed || retired) return;
+      failed = true;
+      clearTimeout(task.timer); clearTimeout(stall);
+      if (!responded) task.reject(error);
+      try { bodyController?.error(error); } catch {}
+      cancelReader(reader); cancelReader(uploadReader);
+      completeBody();
+      stream.close(constants.NGHTTP2_CANCEL);
+      stream.destroy();
+    };
+    stream.on('error', () => task.cancel(failure('stream_failed')));
+    stream.on('aborted', () => task.cancel(failure('stream_aborted')));
+    stream.on('close', () => {
+      transportClosed = true;
+      if (!responded || stream.rstCode !== constants.NGHTTP2_NO_ERROR) task.cancel(failure('stream_closed'));
+      retire();
+    });
+    stream.on('response', headers => {
+      if (failed) return;
+      clearTimeout(task.timer);
+      const status = headers[':status'];
+      if (status < 200 || status > 599 || (status >= 300 && status < 400) ||
+          (headers['content-encoding'] && headers['content-encoding'] !== 'identity')) {
+        task.cancel(failure('unsupported_response')); return;
+      }
+      const resultHeaders = new Headers();
+      for (const [name, values] of Object.entries(headers)) {
+        if (name.startsWith(':')) continue;
+        for (const value of Array.isArray(values) ? values : [values]) resultHeaders.append(name, String(value));
+      }
+      let body = null;
+      if (status === 204 || status === 205) {
+        stream.resume(); bodyDone = true;
+        // A bodyless response still needs END_STREAM. A peer withholding it
+        // must not retain an admission credit forever after fetch resolves.
+        stall = setTimeout(() => task.cancel(failure('reader_stalled')), limits.stallTimeoutMs);
+        retire();
+      } else {
+        // Node and the inner web stream each have finite buffering. The outer
+        // HWM=0 retains the admission credit until the caller consumes/cancels
+        // the body, even if HTTP/2 already received END_STREAM.
+        reader = Readable.toWeb(stream, { strategy: { highWaterMark: 65536, size: chunk => chunk.byteLength } }).getReader();
+        body = new ReadableStream({
+          start(controller) { bodyController = controller; resetStall(); },
+          async pull(controller) {
+            try {
+              const result = await reader.read();
+              if (failed) return;
+              if (result.done) { controller.close(); completeBody(); }
+              else { controller.enqueue(result.value); resetStall(); }
+            } catch { task.cancel(failure('stream_failed')); }
+          },
+          cancel() { task.cancel(abortError()); },
+        }, { highWaterMark: 0 });
+      }
+      responded = true;
+      task.resolve(new Response(body, { status, headers: resultHeaders }));
+    });
+    if (task.body !== null) {
+      const drain = () => new Promise((resolve, reject) => {
+        const cleanup = () => { stream.off('drain', ready); stream.off('close', stopped); stream.off('error', stopped); };
+        const ready = () => { cleanup(); resolve(); };
+        const stopped = () => { cleanup(); reject(failure('upload_failed')); };
+        stream.once('drain', ready); stream.once('close', stopped); stream.once('error', stopped);
+        if (stream.destroyed) stopped();
+      });
+      (async () => {
+        let bytes = 0;
+        const write = async chunk => {
+          if (!(chunk instanceof Uint8Array)) throw failure('invalid_body');
+          bytes += chunk.byteLength;
+          if (bytes > limits.maxBodyBytes) throw failure('body_limit');
+          for (let offset = 0; offset < chunk.byteLength; offset += 16384) {
+            if (failed) return;
+            if (!stream.write(chunk.subarray(offset, offset + 16384))) await drain();
+          }
+        };
+        if (task.body instanceof ReadableStream) {
+          uploadReader = task.body.getReader();
+          try { for (;;) { const { done, value } = await uploadReader.read(); if (done || failed) break; await write(value); } }
+          finally { uploadReader.releaseLock(); }
+        } else await write(task.body);
+        if (!failed) stream.end();
+      })().catch(() => task.cancel(failure('upload_failed')));
+    }
+  }
+
+  async function fetch(input, init = {}) {
+    if (closed) throw failure('pool_closed');
+    if (!init || typeof init !== 'object' || Array.isArray(init)) throw failure('unsupported_request');
+    if (init.method !== undefined && typeof init.method !== 'string') throw failure('unsupported_method');
+    if (typeof input !== 'string' && !(input instanceof URL)) throw failure('unsupported_request');
+    let url;
+    try { url = new URL(input); } catch { throw failure('invalid_endpoint'); }
+    if (url.username || url.password || url.hash || !trustedOwnerOrigin(url.origin, trusted)) throw failure('invalid_endpoint');
+    const allowed = new Set(['method', 'headers', 'body', 'signal', 'credentials', 'redirect', 'cache', 'duplex']);
+    if (Object.keys(init).some(key => !allowed.has(key)) ||
+        (init.credentials !== undefined && init.credentials !== 'omit') ||
+        (init.redirect !== undefined && init.redirect !== 'error') ||
+        (init.cache !== undefined && init.cache !== 'no-store') ||
+        (init.duplex !== undefined && init.duplex !== 'half')) throw failure('unsupported_request');
+    const method = (init.method ?? 'GET').toUpperCase();
+    if (!['GET', 'POST', 'OPTIONS'].includes(method)) throw failure('unsupported_method');
+    const signal = init.signal;
+    if (signal?.aborted) throw abortError();
+    if (signal && (typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function')) throw failure('invalid_signal');
+    let body = init.body ?? null;
+    if (typeof body === 'string') body = new TextEncoder().encode(body);
+    else if (body instanceof ArrayBuffer) body = new Uint8Array(body);
+    if ((body !== null && method !== 'POST') ||
+        (body !== null && !(body instanceof Uint8Array) && !(body instanceof ReadableStream))) throw failure('invalid_body');
+    const bytes = body instanceof Uint8Array ? body.byteLength : 0;
+    if (bytes > limits.maxBodyBytes) throw failure('body_limit');
+    let headers;
+    try { headers = new Headers(init.headers); } catch { throw failure('invalid_headers'); }
+    for (const name of ['connection', 'host', 'transfer-encoding', 'upgrade', 'keep-alive', 'proxy-connection', 'cookie', 'te']) {
+      if (headers.has(name)) throw failure('invalid_headers');
+    }
+    if (headers.has('accept-encoding') && headers.get('accept-encoding') !== 'identity') throw failure('unsupported_encoding');
+    headers.set('accept-encoding', 'identity');
+    const outgoing = { ':method': method, ':path': url.pathname + url.search, [sensitiveHeaders]: [':path', 'authorization'] };
+    let headerBytes = outgoing[':path'].length;
+    for (const [key, value] of headers) { if (key.startsWith(':')) throw failure('invalid_headers'); outgoing[key] = value; headerBytes += key.length + value.length; }
+    if (headerBytes > 16384) throw failure('header_limit');
+    if (stats().pending >= limits.maxPending || pendingBytes + bytes > limits.maxPendingBytes) throw failure('queue_full');
+    let entry = origins.get(url.origin);
+    if (!entry) {
+      if (origins.size >= limits.maxOrigins) {
+        const idleEntry = [...origins.values()].find(value => value.active === 0 && value.queue.length === 0);
+        if (!idleEntry) throw failure('origin_limit');
+        clearTimeout(idleEntry.idle); origins.delete(idleEntry.origin);
+        for (const holder of idleEntry.sessions) holder.session.destroy();
+      }
+      if (sessions.size >= limits.maxOrigins * 2) throw failure('origin_limit');
+      entry = { origin: url.origin, current: null, sessions: new Set(), queue: [], active: 0, live: 0, idle: undefined };
+      origins.set(url.origin, entry);
+    }
+    clearTimeout(entry.idle);
+    return new Promise((resolve, reject) => {
+      const task = { headers: outgoing, body, bytes, signal, resolve, reject,
+        longLived: method === 'GET' && (url.pathname === '/stream/v2' || headers.get('accept') === 'text/event-stream') };
+      task.cancel = error => {
+        removeQueued(entry, task); clearTimeout(task.timer);
+        signal?.removeEventListener('abort', task.aborted); reject(error); idle(entry);
+      };
+      task.aborted = () => task.cancel(abortError());
+      signal?.addEventListener('abort', task.aborted, { once: true });
+      task.timer = setTimeout(() => task.cancel(failure('request_timeout')), limits.requestTimeoutMs);
+      entry.queue.push(task); pendingBytes += bytes;
+      pump(entry);
+    });
+  }
+  async function close() {
+    closed = true;
+    for (const entry of origins.values()) { clearTimeout(entry.idle); rejectQueued(entry, failure('pool_closed')); }
+    const remaining = [...sessions];
+    for (const holder of remaining) {
+      for (const task of [...holder.tasks]) task.cancel(failure('pool_closed'));
+      holder.session.destroy();
+    }
+    await Promise.all(remaining.map(holder => holder.closed));
+    origins.clear();
+  }
+  return Object.freeze({ fetch, close, stats });
+}
