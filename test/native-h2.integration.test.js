@@ -402,3 +402,52 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(requests, 2);
   });
 }
+
+if (!process.env.SSE_TEST_UNTRUSTED) {
+  test('owned product snapshot probe uses actual SDK replay and rejects mismatched rows', { timeout: 10000 }, async t => {
+    const { spawn } = await import('node:child_process');
+    const { tableFromArrays, tableToIPC } = await import('apache-arrow');
+    const table = tableFromArrays({ worker: BigInt64Array.of(1n), sequence: BigInt64Array.of(2n), value: BigInt64Array.of(1000002n) });
+    const ipc = Buffer.from(tableToIPC(table, 'stream')).toString('base64');
+    const schema = Buffer.from(tableToIPC(table.slice(0,0), 'stream')).toString('base64');
+    const frame = (kind, data, cursor) => `event: ${kind}\n${cursor ? `id: ${cursor}\n` : ''}data: ${data}\n\n`;
+    const f = await fixture(t, { handle(stream, headers) {
+      if (headers[':path'] === '/stream/v2/owner') {
+        stream.respond({ ':status':200, 'content-type':'application/json' });
+        stream.end(JSON.stringify({protocol:'boilstream-http-stream-route-v1',endpoint:f.origin}));
+      } else {
+        stream.respond({ ':status':200, 'content-type':'text/event-stream', 'x-boilstream-sse-version':'2' });
+        const cursor = headers['last-event-id'];
+        stream.write(frame('schema',schema,cursor));
+        stream.write(cursor ? frame('batch',ipc,'r1.next') : frame('snapshot',ipc)+frame('snapshot-complete','{}','r1.base'));
+      }
+    } });
+    async function probe(mode, expectedRows, cursor) {
+      const child = spawn(process.execPath,['test/server.owner.mjs'],{stdio:['pipe','pipe','pipe']});
+      t.after(()=>child.kill());
+      const out=[], errors=[];
+      child.stdout.on('data',chunk=>out.push(chunk));child.stderr.on('data',chunk=>errors.push(chunk));
+      child.stdin.end(JSON.stringify({endpoint:`${f.origin}/stream/v2`,allowedOrigins:[f.origin],
+        ca:process.env.SSE_TEST_CERT,token,mode,expectedRows,cursor}));
+      const [code] = await once(child,'close');
+      const stdout=Buffer.concat(out).toString(),stderr=Buffer.concat(errors).toString();
+      assert.ok(!stdout.includes(token) && !stderr.includes(token));
+      return {code,stdout,stderr};
+    }
+    for (const [mode, expectedRows, cursor, finalCursor] of [
+      ['snapshot',[[1,2,1000002]],undefined,'r1.base'],
+      ['resume-schema',[],'r1.base','r1.base'],
+      ['resume-rows',[[1,2,1000002]],'r1.base','r1.next'],
+    ]) {
+      const result=await probe(mode,expectedRows,cursor);
+      assert.equal(result.code,0,result.stderr);
+      const observed=JSON.parse(result.stdout);
+      assert.equal(observed.cursor,finalCursor);assert.equal(observed.rows,expectedRows.length);
+      assert.equal(observed.snapshots,mode==='snapshot'?1:0);
+      assert.equal(observed.discarded,0);assert.equal(observed.schemas,1);
+    }
+    const refused=await probe('snapshot',[[1,2,7]]);
+    assert.equal(refused.code,1);assert.equal(refused.stdout,'');
+    assert.equal(refused.stderr,'application_failed\n');
+  });
+}
