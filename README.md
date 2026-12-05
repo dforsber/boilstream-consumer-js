@@ -396,3 +396,20 @@ and POST strings, byte arrays, ArrayBuffer or byte ReadableStream bodies, up to
 and requests identity encoding. Consume or cancel every response body. Call
 `close()` to cancel requests, close sessions and await transport cleanup;
 `stats()` reports resource counts without credentials or URLs.
+
+Joined topics can share the existing consumer lifecycle through
+`BoilStreamSubscriptions`. Its pure `reconcileSubscriptions(current, desired)`
+helper returns starts, stops and keeps. `set({principal, generation, topics})`
+keeps unchanged subscriptions; visible-tab changes need no transport action.
+`set(null)` logs out and `restart(topic)` explicitly restarts a stopped topic.
+Return `{url, options}` from `subscription(topic, context)`, closing over that
+login's own view and matching applied cursor. The manager uses the same
+`BoilStreamSnapshotConsumer`; it does not add retries or persistence.
+
+Changing principal or login generation aborts old consumers and fences future
+callbacks. Async callbacks already executing must observe `context.signal` or
+check `context.isCurrent()` after awaits before applying effects. A replacement
+for the same topic waits for the old callback to finish; retiring consumers still
+count against `maxSubscriptions` (default 10). `close()` aborts network work
+immediately and waits for callbacks to settle. Terminal errors reach `onError`
+once and require explicit restart. Server authorization remains per request.

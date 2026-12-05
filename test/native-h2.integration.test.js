@@ -268,8 +268,8 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
 }
 
 if (!process.env.SSE_TEST_UNTRUSTED) {
-  test('the actual snapshot SDK and two token-scoped ingesters share one H2 connection with exact rows', { timeout: 5000 }, async t => {
-    const { BoilStreamSnapshotConsumer } = await import('boilstream-consumer');
+  test('the subscription manager, actual snapshot SDK and two ingesters share one H2 connection with exact rows', { timeout: 5000 }, async t => {
+    const { BoilStreamSnapshotConsumer, BoilStreamSubscriptions } = await import('boilstream-consumer');
     const { tableFromArrays, tableToIPC, tableFromIPC } = await import('apache-arrow');
     const tokens = [token, 'b'.repeat(64)], live = new Map(), applied = [[], []], admitted = [];
     let discards = 0, refreshes = 0, runError;
@@ -298,18 +298,27 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       }
     } });
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, maxStreams: 3 }); t.after(() => pool.close());
-    const consumers = tokens.map((credential, index) => new BoilStreamSnapshotConsumer(`${f.origin}/stream/v2`, {
-      fetch: pool.fetch, ownerRouting: { allowedOrigins: [] }, getToken: () => credential,
-      onSnapshotStart() {}, onSnapshot: table => applied[index].push(...table.getChild('value')),
-      onSnapshotComplete() {}, onSnapshotDiscard() { discards++; },
-      onRefreshRequired() { refreshes++; },
-      onBatch: table => { applied[index].push(...table.getChild('value')); consumers[index].close(); },
-      retryMinMs: 1, retryMaxMs: 1, maxRetries: 0,
-    }));
-    t.after(() => consumers.forEach(consumer => consumer.close()));
-    const running = Promise.all(consumers.map(consumer => consumer.run()));
-    running.catch(error => { runError = error; });
-    await waitFor(() => { if (runError) throw runError; return consumers.every(consumer => consumer.cursor !== undefined); });
+    const consumers = [], topics = ['0','1'];
+    const manager = new BoilStreamSubscriptions({
+      maxSubscriptions:2,
+      subscription(topic) {
+        const index=Number(topic);
+        return {url:`${f.origin}/stream/v2`,options:{
+          fetch:pool.fetch, ownerRouting:{allowedOrigins:[]}, getToken:()=>tokens[index],
+          onSnapshotStart() {}, onSnapshot:table=>applied[index].push(...table.getChild('value')),
+          onSnapshotComplete() {}, onSnapshotDiscard() {discards++;}, onRefreshRequired() {refreshes++;},
+          onBatch:table=>{
+            applied[index].push(...table.getChild('value'));
+            manager.set({principal:'fixture',generation:1,topics:topics.filter(topic=>applied[Number(topic)].length<2)});
+          }, retryMinMs:1,retryMaxMs:1,maxRetries:0,
+        }};
+      },
+      createConsumer(url,options) {const consumer=new BoilStreamSnapshotConsumer(url,options);consumers.push(consumer);return consumer;},
+      onError(_topic,error) {runError=error;},
+    });
+    t.after(()=>manager.close());
+    manager.set({principal:'fixture',generation:1,topics});
+    await waitFor(() => { if (runError) throw runError; return consumers.length===2 && consumers.every(consumer => consumer.cursor !== undefined); });
     const acknowledgements = await Promise.all(tokens.map(async (credential, index) => {
       const response = await pool.fetch(`${f.origin}/ingest/${credential}`, {
         method: 'POST', headers: { 'content-type': 'application/vnd.apache.arrow.stream' },
@@ -317,7 +326,8 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       });
       return response.json();
     }));
-    await running;
+    await waitFor(()=>{if(runError)throw runError;return applied.every(rows=>rows.length===2);});
+    await manager.close();
     assert.equal(discards, 0); assert.equal(refreshes, 0);
     assert.deepEqual(applied, [[0, 10], [1, 11]]);
     assert.deepEqual(admitted.sort(), [10, 11]);

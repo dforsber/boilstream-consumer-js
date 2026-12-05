@@ -76,3 +76,34 @@ export declare class BoilStreamSnapshotConsumer {
   /** Aborts network I/O; run waits for the current application callback to settle. */
   close(): void;
 }
+
+export interface SubscriptionScope {
+  principal: string;
+  /** Change on each login, including re-login as the same principal. */
+  generation: number;
+  topics: readonly string[];
+}
+export interface SubscriptionContext {
+  readonly principal: string;
+  readonly generation: number;
+  readonly signal: AbortSignal;
+  /** Async callbacks must check this after awaits before applying effects. */
+  isCurrent(): boolean;
+}
+export declare function reconcileSubscriptions(current: SubscriptionScope | null, desired: SubscriptionScope | null,
+  limit?: number): { stop: string[]; keep: string[]; start: string[] };
+export declare class BoilStreamSubscriptions {
+  constructor(options: {
+    maxSubscriptions?: number;
+    /** Return options closing over this login's own topic view and matching cursor. */
+    subscription(topic: string, context: SubscriptionContext): { url: string; options: SnapshotConsumerOptions };
+    onError?(topic: string, error: unknown, context: SubscriptionContext): void;
+    /** Lifecycle seam for deterministic tests; production defaults to SnapshotConsumer. */
+    createConsumer?(url: string, options: SnapshotConsumerOptions): { run(): Promise<void>; close(): void };
+  });
+  /** Null logs out. Invalid input leaves existing subscriptions untouched. */
+  set(scope: SubscriptionScope | null): void;
+  /** Explicitly resume one stopped consumer with its current view/cursor. */
+  restart(topic: string): void;
+  close(): Promise<void>;
+}

@@ -52,3 +52,17 @@ const nativeTransport = createHttp2Fetch({ allowedOrigins: trustedOrigins });
 const nativeFetch: typeof globalThis.fetch = nativeTransport.fetch;
 void nativeFetch;
 void nativeTransport.close();
+
+import { BoilStreamSubscriptions, reconcileSubscriptions } from 'boilstream-consumer';
+const subscriptions = new BoilStreamSubscriptions({
+  subscription(topic, context) {
+    context.isCurrent(); context.signal.throwIfAborted();
+    return { url: 'https://owner.example/stream/v2', options: {
+      getToken: () => 'a'.repeat(64), onSnapshotStart() {}, onSnapshot() {},
+      onSnapshotComplete() {}, onSnapshotDiscard() {}, onBatch() {}, onRefreshRequired() {},
+    }};
+  },
+});
+const desired = {principal:'alice',generation:1,topics:['one','two']} as const;
+reconcileSubscriptions(null,desired); subscriptions.set(desired); subscriptions.restart('one');
+void subscriptions.close();

@@ -22,7 +22,7 @@ async function command(command, value) {
 }
 const ca = readFileSync(config.ca);
 const files = new Map([
-  ...['index', 'consumer', 'decoder', 'snapshot-consumer'].map(name => [`/src/${name}.js`, new URL(`../src/${name}.js`, import.meta.url)]),
+  ...['index', 'consumer', 'decoder', 'snapshot-consumer', 'stream-routing', 'subscriptions'].map(name => [`/src/${name}.js`, new URL(`../src/${name}.js`, import.meta.url)]),
   ...['index', 'parse', 'errors'].map(name => [`/parser/${name}.js`, new URL(`../node_modules/eventsource-parser/dist/${name}.js`, import.meta.url)]),
   ['/flechette.mjs', new URL('../node_modules/@uwdata/flechette/dist/flechette.mjs', import.meta.url)],
 ]);
