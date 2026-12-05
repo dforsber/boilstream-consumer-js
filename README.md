@@ -410,7 +410,15 @@ and POST strings, byte arrays, ArrayBuffer or byte ReadableStream bodies, up to
 64 MiB total. It omits credentials, rejects redirects and unsupported options,
 and requests identity encoding. Consume or cancel every response body. Call
 `close()` to cancel requests, close sessions and await transport cleanup;
-`stats()` reports resource counts without credentials or URLs.
+`stats()` returns an independent snapshot without credentials, URLs or labels:
+origin/session totals, connecting/accepting/draining sessions, active responses
+and pending opens. Draining includes sessions closing after eviction or shutdown.
+Pool-lifetime counters track session creation/closure, stream creation/release,
+GOAWAY transitions, connection errors, local capacity/dispatch refusals, stream resets
+and stalled readers. Resets include explicit cancellation; HTTP error responses
+remain ordinary responses. Counters survive `close()`, while all resource gauges
+return to zero. Applications can sample these values with their existing metrics
+system; the adapter adds no telemetry exporter or retry loop.
 
 Joined topics can share the existing consumer lifecycle through
 `BoilStreamSubscriptions`. Its pure `reconcileSubscriptions(current, desired)`

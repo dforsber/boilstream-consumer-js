@@ -1,6 +1,7 @@
 // Private fixture stdin/stdout adapter for real product ownership handoffs.
 // Reuse the actual SDK, parser and verified native transport. Never log tokens.
 import assert from 'node:assert/strict';
+import { assertTransportDisposed } from './native-h2-assertions.js';
 import { readFileSync } from 'node:fs';
 import { BoilStreamSnapshotConsumer } from '../src/index.js';
 import { createHttp2Fetch } from '../src/native-h2.js';
@@ -63,7 +64,7 @@ async function main() {
     assert.match(consumer.cursor, /^r1\./);
     assert.equal(config.mode === 'snapshot', snapshots > 0);
     await pool.close();
-    assert.deepEqual(pool.stats(), { origins: 0, sessions: 0, active: 0, pending: 0 });
+    assertTransportDisposed(pool);
     process.stdout.write(JSON.stringify({ cursor: consumer.cursor, rows: rows.length, snapshots, discarded, schemas }) + '\n');
   } finally {
     clearTimeout(timer);

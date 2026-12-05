@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { assertTransportDisposed } from './native-h2-assertions.js';
 import { createSecureServer, sensitiveHeaders, constants } from 'node:http2';
 import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
@@ -50,6 +51,14 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(await written.text(), '{}');
     assert.equal(f.connections, 1);
     assert.equal(f.sessions.size, 1);
+    const observed = pool.stats();
+    assert.equal(observed.accepting, 1);
+    assert.equal(observed.connecting + observed.draining, 0);
+    assert.equal(observed.counters.sessionsCreated, 1);
+    assert.equal(observed.counters.streamsCreated, 6);
+    assert.ok(!JSON.stringify(observed).includes(token) && !JSON.stringify(observed).includes(f.origin));
+    observed.counters.sessionsCreated = 999;
+    assert.equal(pool.stats().counters.sessionsCreated, 1, 'diagnostic snapshots cannot mutate pool counters');
     for (const headers of f.requests) {
       assert.ok(headers[sensitiveHeaders].includes(':path'));
       if (headers.authorization) assert.ok(headers[sensitiveHeaders].includes('authorization'));
@@ -60,7 +69,7 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(f.connections, 1);
     await Promise.all(readers.slice(1).map(reader => reader.cancel()));
     await pool.close();
-    assert.deepEqual(pool.stats(), { origins: 0, sessions: 0, active: 0, pending: 0 });
+    assertTransportDisposed(pool);
   });
 }
 
@@ -77,6 +86,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, requestTimeoutMs: 2000 }); t.after(() => pool.close());
     const connected = once(f.server, 'session');
     const pending = pool.fetch(`${f.origin}/stream/v2/owner`);
+    assert.equal(pool.stats().connecting, 1);
     const [session] = await connected;
     await settings(session, { maxConcurrentStreams: 0 });
     assert.equal(f.requests.length, 0); assert.equal(pool.stats().pending, 1);
@@ -118,10 +128,15 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assert.match(text((await readers[0].read()).value), /after-goaway/);
     assert.equal(await (await pool.fetch(`${f.origin}/stream/v2/owner`)).text(), '{}');
     assert.equal(f.connections, 2); assert.equal(pool.stats().sessions, 2);
+    assert.equal(pool.stats().accepting, 1);
+    assert.equal(pool.stats().draining, 1);
+    assert.equal(pool.stats().counters.goaways, 1);
     f.streams[1].write('data: healthy\n\n');
     assert.match(text((await readers[1].read()).value), /healthy/);
     await Promise.all(readers.map(reader => reader.cancel()));
     await waitFor(() => pool.stats().sessions === 1);
+    assert.equal(pool.stats().draining, 0);
+    assert.equal(pool.stats().counters.sessionsClosed, 1);
     assert.equal(await (await pool.fetch(`${f.origin}/stream/v2/owner`)).text(), '{}');
     assert.equal(f.connections, 2);
   });
@@ -140,6 +155,8 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(pool.stats().active, 2);
     while (pool.stats().active === 2) assert.match(text((await healthy.read()).value), /heartbeat/);
     await assert.rejects(stale.text(), { code: 'reader_stalled' });
+    assert.equal(pool.stats().counters.stalledReaders, 1);
+    assert.equal(pool.stats().counters.resets, 1);
     assert.match(text((await healthy.read()).value), /heartbeat/);
     assert.equal(f.connections, 1);
     await healthy.cancel();
@@ -164,6 +181,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     const reader = (await pool.fetch(`${a.origin}/stream/v2`, streamOptions)).body.getReader();
     await reader.read();
     await assert.rejects(pool.fetch(`${b.origin}/stream/v2/owner`), { code: 'origin_limit' });
+    assert.equal(pool.stats().counters.refusals, 1);
     assert.equal(b.connections, 0);
     await reader.cancel(); await waitFor(() => pool.stats().active === 0);
     assert.equal(await (await pool.fetch(`${b.origin}/stream/v2/owner`)).text(), '{}');
@@ -182,7 +200,9 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     await first; assert.equal(f.requests.length, 0);
     const second = assert.rejects(pool.fetch(`${f.origin}/stream/v2/owner`), { code: 'pool_closed' });
     await pool.close(); await second;
-    assert.deepEqual(pool.stats(), { origins: 0, sessions: 0, active: 0, pending: 0 });
+    assertTransportDisposed(pool);
+    assert.equal(pool.stats().counters.refusals, 2);
+    assert.equal(pool.stats().counters.streamsCreated, 0);
     await assert.rejects(pool.fetch(`${f.origin}/stream/v2/owner`), { code: 'pool_closed' });
   });
 }
@@ -234,6 +254,9 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());
     await assert.rejects(pool.fetch(`${f.origin}/stream/v2/owner`), { code: 'connection_failed' });
     await waitFor(() => pool.stats().sessions === 0);
+    assert.equal(pool.stats().counters.connectionErrors, 1);
+    assert.equal(pool.stats().counters.sessionsCreated, 1);
+    assert.equal(pool.stats().counters.sessionsClosed, 1);
     f.server.listen(port, '127.0.0.1'); await once(f.server, 'listening');
     assert.equal(await (await pool.fetch(`${f.origin}/stream/v2/owner`)).text(), '{}');
     assert.equal(f.connections, 1);
@@ -335,7 +358,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assert.deepEqual(consumers.map(consumer => consumer.cursor), ['r1.live0', 'r1.live1']);
     assert.equal(f.connections, 1);
     await pool.close();
-    assert.deepEqual(pool.stats(), { origins: 0, sessions: 0, active: 0, pending: 0 });
+    assertTransportDisposed(pool);
   });
 }
 

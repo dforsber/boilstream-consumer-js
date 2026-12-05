@@ -14,10 +14,31 @@ export interface Http2FetchOptions {
   stallTimeoutMs?: number;
 }
 export declare class Http2TransportError extends Error { readonly code: string; constructor(code: string); }
+export interface Http2TransportStats {
+  origins: number;
+  sessions: number;
+  connecting: number;
+  accepting: number;
+  draining: number;
+  active: number;
+  pending: number;
+  /** Pool-lifetime counters, retained after close; no origin or credential labels. */
+  counters: {
+    sessionsCreated: number;
+    sessionsClosed: number;
+    streamsCreated: number;
+    streamsReleased: number;
+    goaways: number;
+    connectionErrors: number;
+    refusals: number;
+    resets: number;
+    stalledReaders: number;
+  };
+}
 export declare function createHttp2Fetch(options: Http2FetchOptions): {
   /** Fetch subset: string/URL, GET/POST/OPTIONS, Headers, AbortSignal, bytes/string/
    * ReadableStream body. Credentials omitted; redirects rejected; no retries. */
   fetch: typeof globalThis.fetch;
   close(): Promise<void>;
-  stats(): { origins: number; sessions: number; active: number; pending: number };
+  stats(): Http2TransportStats;
 };

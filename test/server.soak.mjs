@@ -1,6 +1,7 @@
 // One ordinary native client process. The existing product parent owns actors,
 // the phase barrier, process supervision, resource samples and final shutdown.
 import assert from 'node:assert/strict';
+import { assertTransportDisposed } from './native-h2-assertions.js';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -160,7 +161,7 @@ async function main() {
     }
     assert.equal(refreshes,0); assert.equal(discards,0);
     await pool.close();
-    assert.deepEqual(pool.stats(),{origins:0,sessions:0,active:0,pending:0});
+    assertTransportDisposed(pool);
     process.stdout.write(JSON.stringify({index:plan.index,subscriptions:states.length,start:plan.start,end:plan.end,
       accepted,seconds:(Date.now()-phaseStart)/1000,maximumSessions,
       reconnects:states.reduce((n,s)=>n+s.reconnects,0),pauses:states.reduce((n,s)=>n+s.pauses,0),

@@ -50,6 +50,10 @@ void routing;
 import { createHttp2Fetch } from 'boilstream-consumer/native';
 const nativeTransport = createHttp2Fetch({ allowedOrigins: trustedOrigins });
 const nativeFetch: typeof globalThis.fetch = nativeTransport.fetch;
+const nativeStats: import('boilstream-consumer/native').Http2TransportStats = nativeTransport.stats();
+const drainingSessions: number = nativeStats.draining;
+const stalledReaders: number = nativeStats.counters.stalledReaders;
+void [drainingSessions, stalledReaders];
 void nativeFetch;
 void nativeTransport.close();
 

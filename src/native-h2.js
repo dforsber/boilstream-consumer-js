@@ -37,10 +37,22 @@ export function createHttp2Fetch(options = {}) {
   };
   const ca = copyCa(options.ca);
   const origins = new Map(), sessions = new Set();
+  const counters = { sessionsCreated: 0, sessionsClosed: 0, streamsCreated: 0,
+    streamsReleased: 0, goaways: 0, connectionErrors: 0, refusals: 0, resets: 0, stalledReaders: 0 };
+  const refuse = code => { counters.refusals++; return failure(code); };
   let closed = false, pendingBytes = 0;
-  const stats = () => ({ origins: origins.size, sessions: sessions.size,
-    active: [...origins.values()].reduce((sum, entry) => sum + entry.active, 0),
-    pending: [...origins.values()].reduce((sum, entry) => sum + entry.queue.length, 0) });
+  const pendingCount = () => [...origins.values()].reduce((sum, entry) => sum + entry.queue.length, 0);
+  const stats = () => {
+    let connecting = 0, accepting = 0, draining = 0;
+    for (const holder of sessions) {
+      if (holder.draining || holder.session.closed || holder.session.destroyed) draining++;
+      else if (holder.connected) accepting++;
+      else connecting++;
+    }
+    return { origins: origins.size, sessions: sessions.size, connecting, accepting, draining,
+      active: [...origins.values()].reduce((sum, entry) => sum + entry.active, 0),
+      pending: pendingCount(), counters: { ...counters } };
+  };
 
   function removeQueued(entry, task) {
     const index = entry.queue.indexOf(task);
@@ -67,11 +79,12 @@ export function createHttp2Fetch(options = {}) {
     try {
       session = connect(entry.origin, { ca, rejectUnauthorized: true, maxSessionMemory: 16,
         settings: { enablePush: false, initialWindowSize: 65535, maxHeaderListSize: 16384 } });
-    } catch { rejectQueued(entry, failure('connection_failed')); return null; }
+    } catch { counters.connectionErrors++; rejectQueued(entry, failure('connection_failed')); return null; }
     let resolveClosed;
     const holder = { session, active: 0, live: 0, peerLimit: undefined, connected: false, draining: false,
       tasks: new Set(), closed: new Promise(resolve => { resolveClosed = resolve; }) };
     entry.current = holder; entry.sessions.add(holder); sessions.add(holder);
+    counters.sessionsCreated++;
     const timer = setTimeout(() => session.destroy(failure('connection_timeout')), limits.requestTimeoutMs);
     session.on('connect', () => {
       if (!session.encrypted || session.alpnProtocol !== 'h2') { session.destroy(failure('h2_required')); return; }
@@ -80,6 +93,7 @@ export function createHttp2Fetch(options = {}) {
     session.on('remoteSettings', settings => { holder.peerLimit = settings.maxConcurrentStreams; pump(entry); });
     session.on('stream', stream => stream.close(constants.NGHTTP2_CANCEL));
     session.on('goaway', () => {
+      if (!holder.draining) counters.goaways++;
       holder.draining = true;
       if (entry.current === holder) entry.current = null;
       // Already-admitted requests are never replayed. Only unopened queue
@@ -87,10 +101,12 @@ export function createHttp2Fetch(options = {}) {
       pump(entry);
     });
     session.on('error', () => {
+      counters.connectionErrors++;
       if (entry.current === holder) rejectQueued(entry, failure('connection_failed'));
       for (const task of holder.tasks) task.cancel(failure('connection_failed'));
     });
     session.on('close', () => {
+      counters.sessionsClosed++;
       clearTimeout(timer); sessions.delete(holder); entry.sessions.delete(holder);
       if (entry.current === holder) {
         entry.current = null;
@@ -118,7 +134,8 @@ export function createHttp2Fetch(options = {}) {
   function start(entry, holder, task) {
     let stream;
     try { stream = holder.session.request(task.headers, { endStream: task.body === null }); }
-    catch { task.cancel(failure('stream_refused')); return; }
+    catch { task.cancel(refuse('stream_refused')); return; }
+    counters.streamsCreated++;
     holder.active++; entry.active++;
     if (task.longLived) { holder.live++; entry.live++; }
     holder.tasks.add(task);
@@ -127,6 +144,7 @@ export function createHttp2Fetch(options = {}) {
     const retire = () => {
       if (retired || !bodyDone || !transportClosed) return;
       retired = true; clearTimeout(stall); clearTimeout(task.timer);
+      counters.streamsReleased++;
       task.signal?.removeEventListener('abort', task.aborted);
       holder.tasks.delete(task); holder.active--; entry.active--;
       if (task.longLived) { holder.live--; entry.live--; }
@@ -141,6 +159,8 @@ export function createHttp2Fetch(options = {}) {
     task.cancel = error => {
       if (failed || retired) return;
       failed = true;
+      counters.resets++;
+      if (error?.code === 'reader_stalled') counters.stalledReaders++;
       clearTimeout(task.timer); clearTimeout(stall);
       if (!responded) task.reject(error);
       try { bodyController?.error(error); } catch {}
@@ -263,16 +283,16 @@ export function createHttp2Fetch(options = {}) {
     let headerBytes = outgoing[':path'].length;
     for (const [key, value] of headers) { if (key.startsWith(':')) throw failure('invalid_headers'); outgoing[key] = value; headerBytes += key.length + value.length; }
     if (headerBytes > 16384) throw failure('header_limit');
-    if (stats().pending >= limits.maxPending || pendingBytes + bytes > limits.maxPendingBytes) throw failure('queue_full');
+    if (pendingCount() >= limits.maxPending || pendingBytes + bytes > limits.maxPendingBytes) throw refuse('queue_full');
     let entry = origins.get(url.origin);
     if (!entry) {
       if (origins.size >= limits.maxOrigins) {
         const idleEntry = [...origins.values()].find(value => value.active === 0 && value.queue.length === 0);
-        if (!idleEntry) throw failure('origin_limit');
+        if (!idleEntry) throw refuse('origin_limit');
         clearTimeout(idleEntry.idle); origins.delete(idleEntry.origin);
         for (const holder of idleEntry.sessions) holder.session.destroy();
       }
-      if (sessions.size >= limits.maxOrigins * 2) throw failure('origin_limit');
+      if (sessions.size >= limits.maxOrigins * 2) throw refuse('origin_limit');
       entry = { origin: url.origin, current: null, sessions: new Set(), queue: [], active: 0, live: 0, idle: undefined };
       origins.set(url.origin, entry);
     }
