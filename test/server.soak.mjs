@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { tableFromArrays, tableToIPC } from 'apache-arrow';
+import { tableFromArrays, tableToIPC, Table, RecordBatch, Schema } from 'apache-arrow';
 import { BoilStreamSnapshotConsumer } from '../src/index.js';
 import { createHttp2Fetch } from '../src/native-h2.js';
 import { workload, rowIndices, distribution } from './soak-policy.mjs';
@@ -127,7 +127,11 @@ async function main() {
       if (Date.now()>=nextReconnect) { await reconnect(); nextReconnect=Date.now()+plan.reconnectMs; }
       if (plan.index===0 && batch<plan.batches && Date.now()>=phaseStart+batch*plan.intervalMs) {
         const sequence=BigInt64Array.from({length:plan.size},(_,i)=>BigInt(issued+i));
-        const table=tableFromArrays({worker:new BigInt64Array(plan.size),sequence,value:sequence.slice()});
+        const inferred=tableFromArrays({worker:new BigInt64Array(plan.size),sequence,value:sequence.slice()});
+        // Match the fixture's nullable BIGINT columns even when this batch has
+        // no null values. Inference otherwise declares non-nullable fields.
+        const schema=new Schema(inferred.schema.fields.map(field=>field.clone({nullable:true})));
+        const table=new Table(inferred.batches.map(batch=>new RecordBatch(schema,batch.data)));
         const body=new Uint8Array(tableToIPC(table,'stream'));
         sent.push(Date.now()); await write('producer.json',sent); issued+=plan.size;
         // A missing/ambiguous acknowledgement terminates this phase. No POST retry.

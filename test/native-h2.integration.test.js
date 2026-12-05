@@ -459,9 +459,13 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     const { setTimeout:sleep } = await import('node:timers/promises');
-    const { tableFromArrays, tableFromIPC, tableToIPC } = await import('apache-arrow');
-    const arrow = rows => tableFromArrays(Object.fromEntries(['worker','sequence','value'].map(
-      key=>[key,BigInt64Array.from(rows,row=>row[key])])));
+    const { tableFromArrays, tableFromIPC, tableToIPC, Table, RecordBatch, Schema } = await import('apache-arrow');
+    const arrow = rows => {
+      const inferred=tableFromArrays(Object.fromEntries(['worker','sequence','value'].map(
+        key=>[key,BigInt64Array.from(rows,row=>row[key])])));
+      const schema=new Schema(inferred.schema.fields.map(field=>field.clone({nullable:true})));
+      return new Table(inferred.batches.map(batch=>new RecordBatch(schema,batch.data)));
+    };
     const frame = (kind, table, cursor) => `event: ${kind}\n${cursor?`id: ${cursor}\n`:''}data: ${
       table===null?'{}':Buffer.from(tableToIPC(table,'stream')).toString('base64')}\n\n`;
     for (const fault of [null,'row','ack']) {
@@ -478,6 +482,10 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
           stream.on('end',()=>{
             if (fault==='ack') { stream.respond({':status':421});stream.end('{}');return; }
             const table=tableFromIPC(Buffer.concat(chunks));const incoming=table.toArray();
+            // The product's CREATE TABLE declares nullable BIGINT columns.
+            if (table.schema.fields.some(field=>!field.nullable)) {
+              stream.respond({':status':400});stream.end('{}');return;
+            }
             rows.push(...incoming);
             const wire=fault==='row'?arrow(incoming.map(row=>({...row,value:999n}))):table;
             for (const subscriber of streams) subscriber.write(frame('batch',wire,'r1.'+rows.length));
