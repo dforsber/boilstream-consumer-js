@@ -47,6 +47,57 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(s.requests.length, 0);
   });
 } else {
+  test('trusted HTTPS discovery moves owners and resumes after 421 without replacing committed rows', { timeout: 5000 }, async t => {
+    const applied = [], tokens = [];
+    const first = await server(t, (_req, res) => {
+      headers(res); res.end(initial + event('batch', ipc, 'r1.first'));
+    });
+    const second = await server(t, (_req, res, n) => {
+      // Fetch may internally retry one 421 on a fresh connection. Refuse both
+      // so the SDK's own bounded rediscovery path is exercised as well.
+      if (n <= 2) { res.writeHead(421); res.end('wrong owner'); return; }
+      headers(res); res.end(event('schema', schema, 'r1.first') + event('batch', ipc, 'r1.second'));
+    });
+    const seed = await server(t, (req, res, n) => {
+      assert.equal(req.url, '/stream/v2/owner');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ protocol: 'boilstream-http-stream-route-v1',
+        endpoint: new URL(n === 1 ? first.url : second.url).origin }));
+    });
+    const c = new BoilStreamSnapshotConsumer(seed.url, defaults({
+      ownerRouting: { allowedOrigins: [new URL(first.url).origin, new URL(second.url).origin] },
+      getToken: context => { tokens.push(context.unauthorized); return TOKEN; },
+      onSnapshot: rows => applied.push(...rows.getChild('value')),
+      onBatch: (rows, cursor) => { applied.push(...rows.getChild('value')); if (cursor === 'r1.second') c.close(); },
+      onSnapshotDiscard: () => assert.fail('committed snapshot discarded'),
+      onRefreshRequired: () => assert.fail('routing invalidated the view'),
+    }));
+    t.after(() => c.close());
+    await c.run();
+    assert.equal(c.cursor, 'r1.second');
+    assert.deepEqual(applied, [11, null, 11, 11, null, 11, 11, null, 11]);
+    assert.deepEqual(tokens, [false, false, false]);
+    assert.ok(second.requests.length >= 2);
+    assert.ok(second.requests.every(r => r.headers['last-event-id'] === 'r1.first'));
+    assert.equal(seed.requests.length, 3);
+    for (const r of [...seed.requests, ...first.requests, ...second.requests]) {
+      assert.equal(r.headers.authorization, `Bearer ${TOKEN}`);
+      assert.equal(r.headers.cookie, undefined);
+    }
+  });
+
+  test('an untrusted discovered HTTPS origin receives no credentials', { timeout: 5000 }, async t => {
+    const other = await server(t, () => assert.fail('untrusted owner was contacted'));
+    const seed = await server(t, (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ protocol: 'boilstream-http-stream-route-v1', endpoint: new URL(other.url).origin }));
+    });
+    const c = new BoilStreamSnapshotConsumer(seed.url, defaults({ ownerRouting: { allowedOrigins: [] } }));
+    await assert.rejects(c.run(), { code: 'invalid_owner_route' });
+    assert.equal(other.requests.length, 0);
+    assert.equal(seed.requests.length, 1);
+  });
+
   const samples = [{row_start:0, rows:2, ingress_to_publication_us:12500, publication_to_enqueue_us:750},
     {row_start:2, rows:1, ingress_to_publication_us:1000, publication_to_enqueue_us:750}];
   const timing = (overrides = {}) => event('timing', JSON.stringify({version:1,cursor:'r1.timed',samples,...overrides}));

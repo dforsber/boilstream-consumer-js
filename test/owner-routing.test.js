@@ -1,0 +1,189 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { BoilStreamSnapshotConsumer } from 'boilstream-consumer';
+
+const seed = 'https://seed.example/stream/v2';
+const owner = 'https://owner.example';
+const token = 'a'.repeat(64);
+const options = overrides => ({
+  getToken: () => token,
+  onSnapshotStart() {}, onSnapshot() {}, onSnapshotComplete() {},
+  onSnapshotDiscard() {}, onBatch() {}, onRefreshRequired() {},
+  retryMinMs: 1, retryMaxMs: 1, ioTimeoutMs: 100, maxRetries: 0,
+  ownerRouting: { allowedOrigins: [owner] }, ...overrides,
+});
+const route = endpoint => Response.json({ protocol: 'boilstream-http-stream-route-v1', endpoint });
+
+test('discover with the attempt credential before opening the authorized owner', { timeout: 2000 }, async () => {
+  const requests = [], credentials = [];
+  const consumer = new BoilStreamSnapshotConsumer(seed, options({
+    getToken(context) { credentials.push(context.unauthorized); return token; },
+    fetch: async (url, init) => {
+      requests.push({ url, init });
+      if (url === 'https://seed.example/stream/v2/owner') return route(owner);
+      assert.equal(url, `${owner}/stream/v2`);
+      return new Response(null, { status: 503 });
+    },
+  }));
+  await assert.rejects(consumer.run(), { code: 'retry_exhausted' });
+  assert.deepEqual(credentials, [false]);
+  assert.deepEqual(requests.map(r => r.url), ['https://seed.example/stream/v2/owner', `${owner}/stream/v2`]);
+  for (const { init } of requests) {
+    assert.equal(new Headers(init.headers).get('authorization'), `Bearer ${token}`);
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.cache, 'no-store');
+    assert.ok(init.signal.aborted);
+  }
+});
+
+import { canonicalHttpsOrigin, trustedOwnerOrigin, responseAction, retryDelayMs } from '../src/stream-routing.js';
+
+test('canonical origins must be explicit HTTPS authorities inside the trusted deployment', () => {
+  const trusted = new Set([owner, 'https://[::1]:9443']);
+  for (const [value, expected] of [
+    ['HTTPS://OWNER.EXAMPLE:443/', owner], ['https://[::1]:9443/', 'https://[::1]:9443'],
+    ['https://outside.example', null], ['https://owner.example:8443', null],
+    ['https://owner.example/path/..', null], ['https://owner.example/.', null],
+    ['https://owner.example?', null], ['https://owner.example#', null],
+    ['https://owner.example:0', null], ['https://owner.example:', null],
+    ['https://user@owner.example', null], ['https://@owner.example', null],
+    ['http://owner.example', null], ['//owner.example', null],
+    [' https://owner.example', null], ['https://owner.example\n', null],
+    ['https:\\owner.example', null], [null, null], [42, null],
+  ]) assert.equal(trustedOwnerOrigin(value, trusted), expected, String(value));
+  assert.equal(canonicalHttpsOrigin('https://outside.example'), 'https://outside.example');
+});
+
+test('status and retry decisions are pure and bounded by the caller', () => {
+  for (const [status, action] of [[200,'accept'],[401,'reauthenticate'],[421,'retry'],[429,'retry'],
+    [502,'retry'],[503,'retry'],[504,'retry'],[301,'refuse'],[403,'refuse'],[404,'refuse'],[500,'refuse']]) {
+    assert.equal(responseAction(status), action);
+  }
+  assert.equal(retryDelayMs('17', '1', 0), 17);
+  assert.equal(retryDelayMs('invalid', '2', 0), 2000);
+  assert.equal(retryDelayMs(null, 'Thu, 01 Jan 1970 00:00:03 GMT', 1000), 2000);
+  assert.equal(retryDelayMs(null, 'Thu, 01 Jan 1970 00:00:00 GMT', 1000), 0);
+  assert.equal(retryDelayMs('-1', null, 0), 0);
+  assert.equal(retryDelayMs(null, '9999999999999999999999999', 0), 0);
+});
+
+test('421 rediscovery and repeated owner moves retain the applied cursor within one retry budget', { timeout: 2000 }, async () => {
+  const other = 'https://other.example', calls = [], tokens = [];
+  let discoveries = 0, refreshed = 0;
+  const consumer = new BoilStreamSnapshotConsumer(seed, options({
+    cursor: 'r1.applied', maxRetries: 2, ownerRouting: { allowedOrigins: [owner, other] },
+    getToken(context) { tokens.push(context.unauthorized); return token; },
+    onRefreshRequired() { refreshed++; },
+    fetch: async (url, init) => {
+      calls.push([url, new Headers(init.headers).get('last-event-id')]);
+      if (url.endsWith('/owner')) return route(++discoveries === 2 ? other : owner);
+      return new Response(null, { status: 421 });
+    },
+  }));
+  await assert.rejects(consumer.run(), { code: 'retry_exhausted' });
+  assert.deepEqual(calls, [
+    ['https://seed.example/stream/v2/owner', null], [`${owner}/stream/v2`, 'r1.applied'],
+    ['https://seed.example/stream/v2/owner', null], [`${other}/stream/v2`, 'r1.applied'],
+    ['https://seed.example/stream/v2/owner', null], [`${owner}/stream/v2`, 'r1.applied'],
+  ]);
+  assert.deepEqual(tokens, [false, false, false]);
+  assert.equal(refreshed, 0);
+  assert.equal(consumer.cursor, 'r1.applied');
+});
+
+for (const stage of ['discovery', 'stream']) {
+  for (const status of [401, 403]) {
+    test(`${status} at ${stage} never probes another origin; 401 has one token refresh`, { timeout: 2000 }, async () => {
+      const calls = [], tokens = []; let disposed = 0, refreshed = 0;
+      const consumer = new BoilStreamSnapshotConsumer(seed, options({
+        cursor: 'r1.applied', maxRetries: 8,
+        getToken(context) { tokens.push(context.unauthorized); return token; },
+        onRefreshRequired() { refreshed++; },
+        fetch: async (url, init) => {
+          calls.push(url);
+          if (stage === 'stream' && url.endsWith('/owner')) return route(owner);
+          return new Response(new ReadableStream({ cancel() { disposed++; } }), { status });
+        },
+      }));
+      await assert.rejects(consumer.run(), { code: status === 401 ? 'authentication_failed' : 'http_refused' });
+      const target = stage === 'discovery' ? 'https://seed.example/stream/v2/owner' : `${owner}/stream/v2`;
+      assert.deepEqual(calls, [...(stage === 'stream' ? ['https://seed.example/stream/v2/owner'] : []),
+        target, ...(status === 401 ? [target] : [])]);
+      assert.deepEqual(tokens, status === 401 ? [false, true] : [false]);
+      assert.equal(disposed, status === 401 ? 2 : 1);
+      assert.equal(consumer.cursor, undefined);
+      assert.equal(refreshed, 1);
+    });
+  }
+}
+
+for (const [name, response] of [
+  ['untrusted origin', () => route('https://outside.example')],
+  ['path', () => route(`${owner}/private`)],
+  ['protocol', () => Response.json({ protocol: 'old', endpoint: owner })],
+  ['missing body', () => new Response(null, { headers: { 'content-type': 'application/json' } })],
+  ['wrong content type', () => new Response('{}')],
+  ['broken JSON', () => new Response('{', { headers: { 'content-type': 'application/json' } })],
+  ['large body', () => new Response(' '.repeat(4097), { headers: { 'content-type': 'application/json' } })],
+  ['incomplete UTF8', () => new Response(new Uint8Array([0xe2]), { headers: { 'content-type': 'application/json' } })],
+]) {
+  test(`invalid discovery ${name} stops before sending a token to any owner`, { timeout: 2000 }, async () => {
+    let requests = 0;
+    const consumer = new BoilStreamSnapshotConsumer(seed, options({
+      fetch: async url => { requests++; assert.equal(url, 'https://seed.example/stream/v2/owner'); return response(); },
+    }));
+    await assert.rejects(consumer.run(), { code: 'invalid_owner_route' });
+    assert.equal(requests, 1);
+  });
+}
+
+for (const phase of ['fetch', 'body']) {
+  test(`close during discovery ${phase} cancels work without refreshing the application`, { timeout: 2000 }, async () => {
+    let entered, signal, cancelled = 0;
+    const started = new Promise(resolve => { entered = resolve; });
+    const consumer = new BoilStreamSnapshotConsumer(seed, options({
+      onRefreshRequired() { assert.fail('close invalidated application state'); },
+      fetch: async (_url, init) => {
+        signal = init.signal;
+        entered();
+        if (phase === 'fetch') return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+        return new Response(new ReadableStream({ cancel() { cancelled++; } }), { headers: { 'content-type': 'application/json' } });
+      },
+    }));
+    const running = consumer.run();
+    await started;
+    consumer.close();
+    await running;
+    assert.ok(signal.aborted);
+    if (phase === 'body') assert.equal(cancelled, 1);
+  });
+}
+
+test('one finite discovery deadline bounds a stalled body and releases it', { timeout: 2000 }, async () => {
+  let cancelled = 0;
+  const consumer = new BoilStreamSnapshotConsumer(seed, options({
+    cursor: 'r1.applied', ioTimeoutMs: 20,
+    fetch: async () => new Response(new ReadableStream({ cancel() { cancelled++; } }),
+      { headers: { 'content-type': 'application/json' } }),
+  }));
+  await assert.rejects(consumer.run(), { code: 'retry_exhausted' });
+  assert.equal(cancelled, 1);
+  assert.equal(consumer.cursor, 'r1.applied');
+});
+
+test('transient refresh failures stay pinned to the refusing owner until success or explicit 421', { timeout: 2000 }, async () => {
+  const other = 'https://other.example', calls = []; let discovery = 0, stream = 0;
+  const consumer = new BoilStreamSnapshotConsumer(seed, options({
+    cursor: 'r1.applied', maxRetries: 3, ownerRouting: { allowedOrigins: [owner, other] },
+    fetch: async url => {
+      calls.push(url);
+      if (url.endsWith('/owner')) return route(++discovery === 1 ? owner : other);
+      return new Response(null, { status: [401, 503, 421, 503][stream++] });
+    },
+  }));
+  await assert.rejects(consumer.run(), { code: 'retry_exhausted' });
+  assert.deepEqual(calls, ['https://seed.example/stream/v2/owner', `${owner}/stream/v2`,
+    `${owner}/stream/v2`, `${owner}/stream/v2`, 'https://seed.example/stream/v2/owner', `${other}/stream/v2`]);
+  assert.equal(consumer.cursor, 'r1.applied');
+});

@@ -41,3 +41,8 @@ const errorCode: string = new StreamError("protocol_failed").code;
 void [running, committed, errorCode];
 // @ts-expect-error Snapshot activation and refresh callbacks are required.
 new BoilStreamSnapshotConsumer("https://example.invalid/stream/v2", { getToken: () => "a".repeat(64) });
+
+// Routing accepts immutable deployment configuration, never a response-derived allowlist.
+const trustedOrigins: readonly string[] = ['https://owner.example'];
+const routing: import('../src/index.js').SnapshotConsumerOptions['ownerRouting'] = { allowedOrigins: trustedOrigins };
+void routing;

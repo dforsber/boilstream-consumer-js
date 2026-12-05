@@ -37,6 +37,9 @@ export interface ServerTimingSample {
 
 /** Experimental v2 client; requires a server explicitly advertising SSE v2. */
 export interface SnapshotConsumerOptions {
+  /** Discover before each attempt. HTTPS origins are exact, canonical trust entries;
+   * the constructor's origin is also trusted. Omit to keep manual endpoint routing. */
+  ownerRouting?: { allowedOrigins: readonly string[] };
   getToken: (context: { signal: AbortSignal; unauthorized: boolean }) => string | Promise<string>;
   /** Must correspond to already committed application state, never provisional rows. */
   cursor?: ReplayCursor;

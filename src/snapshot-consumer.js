@@ -1,5 +1,6 @@
 import { createParser } from 'eventsource-parser';
 import { decodeArrowIPC } from './decoder.js';
+import { ownerRoutingPolicy, decodeOwnerRoute, responseAction, retryDelayMs } from './stream-routing.js';
 
 /** Stable, redacted errors: never include credentials, response bodies or URLs. */
 export class StreamError extends Error {
@@ -19,14 +20,17 @@ class Retry extends Error {
 const fail = code => { throw new StreamError(code); };
 const cursorValid = value => typeof value === 'string' && value.length <= 8192 && /^r1\.[A-Za-z0-9_-]+$/.test(value);
 const positive = (value, max) => Number.isSafeInteger(value) && value > 0 && value <= max;
+const discardResponse = response => response?.body?.cancel();
 
 /** Await external I/O with cancellation and a deadline; do not race app commits. */
-function io(operation, controller, milliseconds) {
+function io(operation, controller, milliseconds, discard) {
   const signal = controller.signal;
   return new Promise((resolve, reject) => {
     if (signal.aborted) { reject(new Retry()); return; }
-    let timer;
+    let timer, settled = false;
     const finish = (settle, value) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       signal.removeEventListener('abort', aborted);
       settle(value);
@@ -37,7 +41,13 @@ function io(operation, controller, milliseconds) {
     Promise.resolve().then(() => {
       if (signal.aborted) throw new Retry();
       return operation();
-    }).then(value => finish(resolve, value), () => finish(reject, new Retry()));
+    }).then(value => {
+      if (settled) {
+        // A custom fetch can resolve after cancellation won. It still owns a
+        // response body, which must be disposed without reviving the attempt.
+        try { Promise.resolve(discard?.(value)).catch(() => {}); } catch {}
+      } else finish(resolve, value);
+    }, () => finish(reject, new Retry()));
   });
 }
 function delay(milliseconds, signal) {
@@ -56,7 +66,7 @@ function delay(milliseconds, signal) {
 export class BoilStreamSnapshotConsumer {
   #url; #options; #fetch; #controller = new AbortController();
   #cursor; #schema = null; #running = false; #provisional = false;
-  #progress = 0;
+  #progress = 0; #routing; #reauthenticateStream = false;
 
   constructor(url, options) {
     let endpoint;
@@ -81,6 +91,10 @@ export class BoilStreamSnapshotConsumer {
     if (o.cursor !== undefined && !cursorValid(o.cursor)) fail('invalid_cursor');
     this.#cursor = o.cursor;
     this.#url = endpoint.href;
+    if (o.ownerRouting !== undefined) {
+      this.#routing = ownerRoutingPolicy(endpoint.href, o.ownerRouting);
+      if (!this.#routing) fail('invalid_owner_routing');
+    }
     const fetch = options.fetch ?? globalThis.fetch;
     if (typeof fetch !== 'function') fail('fetch_unavailable');
     // Browser fetch is receiver-sensitive; a stored private field otherwise
@@ -146,6 +160,58 @@ export class BoilStreamSnapshotConsumer {
     }
   }
 
+  #checkResponse(response, stream) {
+    if (response.redirected) fail('http_refused');
+    switch (responseAction(response.status)) {
+      case 'accept':
+        if (stream) this.#reauthenticateStream = false;
+        return;
+      case 'reauthenticate':
+        this.#reauthenticateStream = stream;
+        throw new Retry(true);
+      case 'retry':
+        if (stream && response.status === 421) this.#reauthenticateStream = false;
+        throw new Retry(false, retryDelayMs(
+          response.headers.get('x-retry-after-ms'), response.headers.get('retry-after'), Date.now()));
+      default: fail('http_refused');
+    }
+  }
+
+  async #discover(token, controller) {
+    const o = this.#options;
+    let response, reader;
+    // One finite discovery deadline, including slow/trickled response bodies.
+    const timer = setTimeout(() => controller.abort(), o.ioTimeoutMs);
+    try {
+      response = await io(() => this.#fetch(this.#routing.discoveryUrl, {
+        method: 'GET', headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+        signal: controller.signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
+      }), controller, o.ioTimeoutMs, discardResponse);
+      this.#checkResponse(response, false);
+      if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json' ||
+          !response.body) fail('invalid_owner_route');
+      reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      let text = '', bytes = 0;
+      for (;;) {
+        const { done, value } = await io(() => reader.read(), controller, o.ioTimeoutMs);
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > 4096) fail('invalid_owner_route');
+        try { text += decoder.decode(value, { stream: true }); }
+        catch { fail('invalid_owner_route'); }
+      }
+      try { text += decoder.decode(); } catch { fail('invalid_owner_route'); }
+      const endpoint = decodeOwnerRoute(text, this.#routing.trustedOrigins);
+      if (!endpoint) fail('invalid_owner_route');
+      return endpoint;
+    } finally {
+      clearTimeout(timer);
+      if (reader) { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+      else if (response?.body) await response.body.cancel().catch(() => {});
+    }
+  }
+
   async #connection(unauthorized) {
     const controller = new AbortController();
     const closed = () => controller.abort();
@@ -158,18 +224,17 @@ export class BoilStreamSnapshotConsumer {
     try {
       const token = await io(() => o.getToken({ signal, unauthorized }), controller, o.ioTimeoutMs);
       if (typeof token !== 'string' || !/^(?:[A-Fa-f0-9]{64}|[A-Fa-f0-9]{128})$/.test(token)) fail('invalid_credential');
+      // A 401 refresh retries that same authority; it never probes another owner.
+      if (this.#routing && !this.#reauthenticateStream) {
+        this.#url = await this.#discover(token, controller);
+      }
       const headers = { Accept: 'text/event-stream', Authorization: `Bearer ${token}` };
       if (this.#cursor !== undefined) headers['Last-Event-ID'] = this.#cursor;
       if (o.serverTiming) headers['X-BoilStream-Timing'] = '1';
       response = await io(() => this.#fetch(this.#url, {
         method: 'GET', headers, signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
-      }), controller, o.ioTimeoutMs);
-      if (response.status === 401) throw new Retry(true);
-      if ([429, 502, 503, 504].includes(response.status)) {
-        const seconds = Number(response.headers.get('retry-after'));
-        throw new Retry(false, Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0);
-      }
-      if (response.status !== 200) fail('http_refused');
+      }), controller, o.ioTimeoutMs, discardResponse);
+      this.#checkResponse(response, true);
       if (response.headers.get('x-boilstream-sse-version') !== '2' ||
           response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream' || !response.body) fail('protocol_mismatch');
       reader = response.body.getReader();

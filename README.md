@@ -348,3 +348,18 @@ before its cursor commits. Malformed diagnostics fail closed.
 Without opt-in the server sends the unchanged v2 stream. Older servers, historical
 replay, untimed producers and batches exceeding diagnostic limits omit timing;
 `context.serverTiming` is then undefined. No additional polling is performed.
+
+### Direct owner discovery (snapshot v2)
+
+Set `ownerRouting: { allowedOrigins: ['https://owner-a.example', 'https://owner-b.example'] }`
+on `BoilStreamSnapshotConsumer` to discover before each connection attempt. The
+constructor URL identifies the trusted discovery seed (`/stream/v2/owner`); its
+origin is automatically trusted. Additional entries must be explicit HTTPS origins
+from deployment configuration. Omit the option for manually addressed streams.
+
+Discovery and streaming use the same attempt credential and retry budget, omit
+cookies, reject redirects, and share the supplied `fetch`. A 421 rediscoveres without
+invalidating the applied cursor. A 401 permits one credential refresh at the same
+endpoint; 403 stops. Discovery bodies are limited to 4 KiB and one I/O deadline.
+Cancellation disposes response bodies, including fetch responses that arrive late.
+This adds no SSE framing or cursor format and makes no browser TCP-count guarantee.
