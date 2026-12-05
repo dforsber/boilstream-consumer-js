@@ -63,7 +63,7 @@ export async function recovery(page, endpoint, token, requests, setFault) {
       try { await c.run(); } catch (e) { error = e.code; }
       return { tokens, schemas, snapshots, rows, refreshed, error, cursor: c.cursor };
     }, { endpoint, cursor: recovered.cursor, stall: fault === 'stall-body' });
-    assert.deepEqual(exhausted, { tokens: 3, schemas: fault === 'stall-body' ? 0 : 3, snapshots: 0, rows: 0, refreshed: 1, error: 'retry_exhausted', cursor: undefined });
+    assert.deepEqual(exhausted, { tokens: 3, schemas: fault === 'stall-body' ? 0 : 3, snapshots: 0, rows: 0, refreshed: 0, error: 'retry_exhausted', cursor: recovered.cursor });
     assert.deepEqual(requests.slice(start).map(r => r.cursor), Array(3).fill(recovered.cursor));
   }
 

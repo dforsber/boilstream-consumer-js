@@ -1,11 +1,14 @@
-// Actual SDK -> loopback HTTP proxy -> verified TLS/HTTP2 BoilStream.
+// Actual SDK -> verified TLS/H2 BoilStream; proxy is used only for fault injection.
 // Invoked by the server's test-sse-browser target; stdin carries private fixture
 // credentials, stdout is bounded fixture control. Never fabricate SSE frames.
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { connect } from 'node:http2';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { trustedBrowser } from './browser-trust.mjs';
 import { createInterface } from 'node:readline';
 import { chromium, firefox, webkit } from 'playwright';
 
@@ -21,6 +24,10 @@ async function command(command, value) {
   assert.ok(!reply.done && JSON.parse(reply.value).ok, 'native fixture command failed');
 }
 const ca = readFileSync(config.ca);
+const direct = config.suite === 'direct';
+const cleanup = [];
+const resources = { after: remove => cleanup.push(remove) };
+const version = browser => (browser.browser?.() ?? browser).version();
 const files = new Map([
   ...['index', 'consumer', 'decoder', 'snapshot-consumer', 'stream-routing', 'subscriptions'].map(name => [`/src/${name}.js`, new URL(`../src/${name}.js`, import.meta.url)]),
   ...['index', 'parse', 'errors'].map(name => [`/parser/${name}.js`, new URL(`../node_modules/eventsource-parser/dist/${name}.js`, import.meta.url)]),
@@ -102,15 +109,29 @@ try {
   await once(upstream, 'connect');
   assert.equal(upstream.socket.authorized, true);
   upstream.on('error', () => {}); // Individual streams surface failures to the SDK.
-  const origin = await listen(app, config.appPort), endpoint = (await listen(proxy)) + '/stream/v2';
+  const origin = await listen(app, config.appPort);
+  const proxyEndpoint = (await listen(proxy)) + '/stream/v2';
+  const endpoint = direct ? config.endpoint : proxyEndpoint;
   const expected = [null, '11', '11', '9007199254740993'];
   let checks = 0;
   assert.ok(['chromium', 'firefox', 'webkit'].includes(config.browser));
-  assert.ok(['snapshot', 'recovery'].includes(config.suite ?? 'snapshot'));
+  assert.ok(['snapshot', 'recovery', 'direct'].includes(config.suite ?? 'snapshot'));
   for (const [name, engine] of Object.entries({ chromium, firefox, webkit }).filter(([name]) => name === config.browser)) {
-    browser = await engine.launch();
+    if (direct) {
+      const dir = mkdtempSync(join(tmpdir(), 'boilstream-native-browser-'));
+      resources.after(() => rmSync(dir, { recursive: true, force: true }));
+      browser = await trustedBrowser(resources, name, engine, dir, config);
+    } else browser = await engine.launch();
     const page = await browser.newPage();
-    const errors = [];
+    const errors = [], observations = [];
+    if (direct) page.on('request', request => {
+      if (request.url() !== endpoint || request.method() !== 'GET') return;
+      observations.push(request.allHeaders().then(headers => requests.push({
+        cursor: headers['last-event-id'],
+        credential: headers.authorization === `Bearer ${config.good}` ? 'good' : 'bad',
+        origin: headers.origin,
+      })));
+    });
     page.on('pageerror', error => errors.push(error.message));
     const value = 23;
     await page.exposeFunction('appendNative', () => command('append', value));
@@ -119,11 +140,11 @@ try {
       const { recovery } = await import('./server.recovery.mjs');
       checks = await recovery(page, endpoint, config.good, requests, setFault);
       assert.deepEqual(errors, []);
-      process.stderr.write(`${name} ${browser.version()}: disconnect replay, retry exhaustion, stalled proxy, disposal PASS\n`);
+      process.stderr.write(`${name} ${version(browser)}: disconnect replay, retry exhaustion, stalled proxy, disposal PASS\n`);
       await browser.close(); browser = undefined;
       continue;
     }
-    interruptSnapshot = true;
+    interruptSnapshot = !direct;
     const requestStart = requests.length;
     const result = await page.evaluate(async ({ endpoint, bad, good }) => {
       const { BoilStreamSnapshotConsumer } = await import('/src/index.js');
@@ -165,10 +186,11 @@ try {
       return { active, starts, discards, renewals, refreshed, cut, liveRows, liveCursor: live.cursor, cursorDuringCommit,
         applicationError, rejectedRows, rejectedCursor: rejected.cursor, failures, replayRows, resumeCursor: resume.cursor, snapshotOnResume };
     }, { endpoint, bad: config.bad, good: config.good });
+    await Promise.all(observations);
     assert.deepEqual(errors, []);
     assert.deepEqual(result.active.slice().sort(), expected.slice().sort());
-    assert.equal(result.starts, 2); assert.equal(result.discards, 1);
-    assert.deepEqual(result.renewals, [false, true, false]);
+    assert.equal(result.starts, direct ? 1 : 2); assert.equal(result.discards, direct ? 0 : 1);
+    assert.deepEqual(result.renewals, direct ? [false, true] : [false, true, false]);
     assert.equal(result.refreshed, 0); assert.match(result.cut, /^r1\./);
     assert.deepEqual(result.liveRows, [String(value)]);
     assert.equal(result.cursorDuringCommit, result.cut);
@@ -179,20 +201,22 @@ try {
     assert.deepEqual(result.replayRows, [String(value)]);
     assert.equal(result.resumeCursor, result.liveCursor); assert.equal(result.snapshotOnResume, 0);
     const seen = requests.slice(requestStart);
-    assert.deepEqual(seen.map(request => request.credential), ['bad', 'good', 'good', 'good', 'good', 'good']);
-    assert.deepEqual(seen.map(request => request.cursor), [undefined, undefined, undefined, result.cut, result.cut, result.cut]);
+    assert.deepEqual(seen.map(request => request.credential), direct ? ['bad', 'good', 'good', 'good', 'good'] : ['bad', 'good', 'good', 'good', 'good', 'good']);
+    assert.deepEqual(seen.map(request => request.cursor), direct ? [undefined, undefined, result.cut, result.cut, result.cut] : [undefined, undefined, undefined, result.cut, result.cut, result.cut]);
     assert.ok(seen.every(request => request.origin === origin));
     // Browsers may cache every header permitted by the first response (WebKit),
     // or preflight again when Last-Event-ID is first used (Chromium/Firefox).
-    assert.ok(preflights.length > 0 && preflights.every(headers => headers.includes('authorization')));
-    assert.ok(responses.filter(response => response.method === 'OPTIONS').every(response =>
-      response.status === 204 && response.origin === origin &&
-      response.allowed.split(',').map(value => value.trim()).includes('last-event-id')));
+    if (!direct) {
+      assert.ok(preflights.length > 0 && preflights.every(headers => headers.includes('authorization')));
+      assert.ok(responses.filter(response => response.method === 'OPTIONS').every(response =>
+        response.status === 204 && response.origin === origin &&
+        response.allowed.split(',').map(value => value.trim()).includes('last-event-id')));
+    }
     checks += 4; expected.push(String(value));
-    process.stderr.write(`${name} ${browser.version()}: snapshot restart/renewal, live commit, app failure, replay PASS\n`);
+    process.stderr.write(`${name} ${version(browser)}: snapshot restart/renewal, live commit, app failure, replay PASS\n`);
     await browser.close(); browser = undefined;
   }
-  assert.equal(interrupted, config.suite === 'recovery' ? 4 : 1);
+  assert.equal(interrupted, direct ? 0 : config.suite === 'recovery' ? 4 : 1);
   assert.equal(checks, 4);
   await command('complete', checks);
 } catch (error) {
@@ -200,9 +224,15 @@ try {
   throw error;
 } finally {
   clearTimeout(deadline);
-  if (browser) await browser.close();
-  for (const stream of sessions) stream.close();
-  if (upstream) upstream.destroy();
-  await Promise.all([shutdown(proxy), shutdown(app)]);
-  lines.close(); process.stdin.destroy();
+  // Always remove fixture trust, even if closing a browser or server fails.
+  const failures = [];
+  const removals = [
+    async () => { if (browser) await browser.close(); },
+    () => { for (const stream of sessions) stream.close(); upstream?.destroy(); },
+    () => shutdown(proxy), () => shutdown(app),
+    () => { lines.close(); process.stdin.destroy(); },
+    ...cleanup.reverse(),
+  ];
+  for (const remove of removals) try { await remove(); } catch (error) { failures.push(error); }
+  if (failures.length) throw new AggregateError(failures, 'browser fixture cleanup failed');
 }

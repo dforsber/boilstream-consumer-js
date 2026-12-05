@@ -286,10 +286,25 @@ WebKit against a real native BoilStream fixture, with snapshot interruption,
 revoked-token renewal, exact large integers/nulls/duplicates, live application
 commits, callback failure and replay from the previous committed cursor.
 
-The browser app and proxy use loopback HTTP; the proxy verifies the real server's
-TLS certificate and speaks HTTP/2. An untrusted-CA negative control must fail.
-This is local integration evidence, not qualification of browser-facing deployment
-TLS, a production proxy configuration, cluster failover or sustained load.
+The six fault-injection cases retain the loopback HTTP proxy, which verifies the
+real server's TLS certificate and speaks HTTP/2. Three additional `direct_*` cases
+connect browsers straight to the HTTPS server. Server-side test observations
+require every stream request to use H2 and report the observed TCP count. These
+cases retain real authorization, Arrow snapshots, live commits and exact replay.
+The direct trust harness currently targets Linux: install NSS `certutil`, OpenSSL,
+a C compiler, `pkg-config` and GIO development files alongside Playwright's browser
+runtime dependencies. `SSE_TEST_CERTUTIL` may name an explicit `certutil` executable.
+Chromium temporarily trusts only the exact fixture peer in the current user's NSS
+database; Firefox uses a private profile and WebKit a process-local GIO trust store.
+Cleanup removes fixture trust. Certificate/hostname checks remain enabled.
+
+`npm run test:browser:h2` separately runs six direct TLS/H2 SDK cases in all three
+engines: trusted/untrusted TLS, three overlapping topics across two owners, mixed
+Arrow POSTs, independent cancellation and exact cursor recovery after stale-owner
+refusal. It records initial/cumulative sockets and mixed SSE/POST reuse. The owner
+and Arrow wire are fixtures; the server target above supplies real storage and
+authorization coverage. These are local integration gates; deployed edge, cold
+cluster migration and sustained load remain separate qualifications.
 
 On 2026-11-08, all six snapshot/recovery cases passed on macOS in Chromium,
 Firefox and WebKit against the merged native baseline. The previously failing
