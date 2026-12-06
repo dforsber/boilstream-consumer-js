@@ -1,4 +1,11 @@
 import { connect, constants, sensitiveHeaders } from 'node:http2';
+import { channel } from 'node:diagnostics_channel';
+const requestTiming = channel('boilstream.http2.request');
+let nextTimingId = 0;
+function mark(task, phase, extra = {}) {
+  if (task.timing) requestTiming.publish({ id: task.timing.id, phase,
+    elapsedMs: performance.now() - task.timing.started, ...extra });
+}
 import { Readable } from 'node:stream';
 import { canonicalHttpsOrigin, trustedOwnerOrigin } from './stream-routing.js';
 import { nextRequest } from './native-h2-policy.js';
@@ -132,10 +139,15 @@ export function createHttp2Fetch(options = {}) {
   }
 
   function start(entry, holder, task) {
+    if (task.timing) mark(task, "stream_start", { active: holder.active, peerLimit: holder.peerLimit });
     let stream;
     try { stream = holder.session.request(task.headers, { endStream: task.body === null }); }
     catch { task.cancel(refuse('stream_refused')); return; }
     counters.streamsCreated++;
+    if (task.timing) {
+      stream.once('finish', () => mark(task, 'upload_finished'));
+      stream.once('end', () => mark(task, 'response_end'));
+    }
     holder.active++; entry.active++;
     if (task.longLived) { holder.live++; entry.live++; }
     holder.tasks.add(task);
@@ -178,6 +190,7 @@ export function createHttp2Fetch(options = {}) {
     });
     stream.on('response', headers => {
       if (failed) return;
+      if (task.timing) mark(task, 'response_headers', { serverOperation: headers['x-boilstream-diagnostic-id'] ?? null });
       clearTimeout(task.timer);
       const status = headers[':status'];
       if (status < 200 || status > 599 || (status >= 300 && status < 400) ||
@@ -300,6 +313,11 @@ export function createHttp2Fetch(options = {}) {
     return new Promise((resolve, reject) => {
       const task = { headers: outgoing, body, bytes, signal, resolve, reject,
         longLived: method === 'GET' && (url.pathname === '/stream/v2' || headers.get('accept') === 'text/event-stream') };
+      if (requestTiming.hasSubscribers && method === 'POST') {
+        task.timing = { id: ++nextTimingId, started: performance.now() };
+        mark(task, 'queued', { connected: Boolean(entry.current?.connected),
+          peerLimit: entry.current?.peerLimit ?? null, active: entry.active, pending: entry.queue.length });
+      }
       task.cancel = error => {
         removeQueued(entry, task); clearTimeout(task.timer);
         signal?.removeEventListener('abort', task.aborted); reject(error); idle(entry);

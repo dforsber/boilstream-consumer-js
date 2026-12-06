@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { channel } from 'node:diagnostics_channel';
 import assert from 'node:assert/strict';
 import { assertTransportDisposed } from './native-h2-assertions.js';
 import { createSecureServer, sensitiveHeaders, constants } from 'node:http2';
@@ -495,7 +496,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       const directory=await mkdtemp(join(tmpdir(),'sse-soak-'));t.after(()=>rm(directory,{recursive:true,force:true}));
       await writeFile(join(directory,'control.json'),JSON.stringify({start:false,stop:false}));
       await writeFile(join(directory,'producer.json'),'[]');
-      const streams=new Set(),rows=[];let posts=0;
+      const streams=new Set(),timingStreams=new WeakSet(),rows=[];let posts=0;
       const f=await fixture(t,{handle(stream,headers){
         if (headers[':path']==='/stream/v2/owner') {
           stream.respond({':status':200,'content-type':'application/json'});
@@ -511,8 +512,14 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
             }
             rows.push(...incoming);
             const wire=fault==='row'?arrow(incoming.map(row=>({...row,value:999n}))):table;
-            for (const subscriber of streams) subscriber.write(frame('batch',wire,'r1.'+rows.length));
-            stream.respond({':status':200});stream.end(JSON.stringify({status:'success',rows:table.numRows}));
+            for (const subscriber of streams) {
+              if (timingStreams.has(subscriber) && headers['x-boilstream-timing'] === '1')
+                subscriber.write('event: timing\ndata: '+JSON.stringify({version:1,cursor:'r1.'+rows.length,
+                  samples:[{row_start:0,rows:table.numRows,ingress_to_publication_us:100,publication_to_enqueue_us:20}]})+'\n\n');
+              subscriber.write(frame('batch',wire,'r1.'+rows.length));
+            }
+            stream.respond({':status':200,'x-boilstream-diagnostic-id':String(posts)});
+            stream.end(JSON.stringify({status:'success',rows:table.numRows}));
           });
         } else {
           stream.respond({':status':200,'content-type':'text/event-stream','x-boilstream-sse-version':'2'});
@@ -526,6 +533,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
             if (replay.length) stream.write(frame('batch',arrow(replay),'r1.'+rows.length));
           }
           const heartbeat=setInterval(()=>stream.write('event: heartbeat\ndata: \n\n'),10);
+          if (headers['x-boilstream-timing'] === '1') timingStreams.add(stream);
           streams.add(stream);stream.on('close',()=>{clearInterval(heartbeat);streams.delete(stream);});
         }
       }});
@@ -535,7 +543,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       const exited=once(child,'close');
       child.stdin.end(JSON.stringify({index:0,subscriptions:2,start:0,batches:20,size:2,intervalMs:30,
         reconnectMs:150,slowMs:100,slowEveryMs:200,stallTimeoutMs:50,directory,endpoint:f.origin+'/stream/v2',
-        allowedOrigins:[f.origin],ingestEndpoint:f.origin,ca:process.env.SSE_TEST_CERT,token,ingestToken:token}));
+        allowedOrigins:[f.origin],ingestEndpoint:f.origin,ca:process.env.SSE_TEST_CERT,token,ingestToken:token,serverTiming:true}));
       const readyDeadline=Date.now()+5000;
       for (;;) {
         try { await readFile(join(directory,'ready-0.json'));break; } catch(error) { if(error.code!=='ENOENT')throw error; }
@@ -557,7 +565,46 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
         assert.ok(result.reconnects>0 && result.pauses>0 && result.recoveries>0);
         assert.equal(f.connections,1);assert.equal(result.maximumSessions,1);
         assert.ok(result.deliveryMs.count>0 && result.slowDeliveryMs.count>0);
+        const timings=JSON.parse(await readFile(join(directory,'request-timing-0.json'),'utf8'));
+        assert.equal(timings.requests.length,20);assert.equal(timings.transport.length,100);
+        assert.deepEqual(timings.requests.map(row=>row.serverOperation),Array.from({length:20},(_,i)=>String(i+1)));
+        assert.ok(timings.requests.every(row=>row.fetchToAckMs>=row.headersMs && row.clientFileMs>=0));
+        assert.ok(timings.delivery.length>0);
+        assert.ok(timings.delivery.every(row=>row.samples[0].ingress_to_publication_us===100));
+        assert.ok(!JSON.stringify(timings).includes(token));
       }
     }
+  });
+}
+
+if (!process.env.SSE_TEST_UNTRUSTED) {
+  test('request timing attributes queued transport waits without credentials', { timeout: 5000 }, async t => {
+    const events = [], timing = channel('boilstream.http2.request');
+    const capture = value => events.push(value);
+    timing.subscribe(capture); t.after(() => timing.unsubscribe(capture));
+    const f = await fixture(t, { settings: { maxConcurrentStreams: 0 } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert });
+    t.after(() => pool.close());
+    const connection = once(f.server, 'session');
+    const pending = pool.fetch(`${f.origin}/ingest/${token}`, { method: 'POST',
+      headers: { authorization: `Bearer ${token}` }, body: new Uint8Array([1, 2, 3]) });
+    const [session] = await connection;
+    await turn();
+    assert.deepEqual(events.map(event => event.phase), ['queued']);
+    await settings(session, { maxConcurrentStreams: 1 });
+    assert.equal(await (await pending).text(), '{}');
+    await pool.close();
+    const phases = events.map(event => event.phase);
+    for (const phase of ['queued', 'stream_start', 'upload_finished', 'response_headers', 'response_end'])
+      assert.equal(phases.filter(value => value === phase).length, 1);
+    assert.equal(new Set(events.map(event => event.id)).size, 1);
+    assert.ok(events.every(event => Number.isFinite(event.elapsedMs) && event.elapsedMs >= 0));
+    const elapsed = phase => events.find(event => event.phase === phase).elapsedMs;
+    assert.ok(elapsed('stream_start') >= elapsed('queued'));
+    assert.ok(elapsed('response_headers') >= elapsed('stream_start'));
+    assert.ok(elapsed('response_end') >= elapsed('response_headers'));
+    assert.ok(!JSON.stringify(events).includes(token));
+    assert.ok(!JSON.stringify(events).includes(f.origin));
+    assertTransportDisposed(pool);
   });
 }

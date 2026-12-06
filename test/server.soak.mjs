@@ -1,6 +1,7 @@
 // One ordinary native client process. The existing product parent owns actors,
 // the phase barrier, process supervision, resource samples and final shutdown.
 import assert from 'node:assert/strict';
+import { channel } from 'node:diagnostics_channel';
 import { assertTransportDisposed } from './native-h2-assertions.js';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
@@ -39,6 +40,10 @@ async function main() {
     streams:states.map(state=>({opens:state.opensAfterReady,reconnects:state.reconnects,pauses:state.pauses})),
   });
   const delivery = [], slowDelivery = [], acknowledgements = [], sent = [];
+  const requestStages = [], transportStages = [], deliveryStages = [];
+  const timingChannel = channel('boilstream.http2.request');
+  const captureTiming = value => { if (transportStages.length < plan.batches * 6) transportStages.push(value); };
+  timingChannel.subscribe(captureTiming);
   let stopping=false, failure, phaseStart=0, issued=plan.start, accepted=0, maximumSessions=0, refreshes=0, discards=0;
   const captureFailure = error => { failure ??= error; };
   const check = () => { if (failure) throw failure; };
@@ -60,6 +65,7 @@ async function main() {
     state.starts++;
     const consumer = new BoilStreamSnapshotConsumer(config.endpoint, {
       cursor, ownerRouting:{allowedOrigins:config.allowedOrigins},
+      serverTiming: config.serverTiming === true,
       fetch: async (url, options) => {
         if (new URL(url).pathname === '/stream/v2' && state.ready) state.opensAfterReady++;
         return pool.fetch(url,options);
@@ -71,7 +77,9 @@ async function main() {
       onSnapshotComplete() { assert.equal(state.rows,plan.start); state.ready=true; },
       onSnapshotDiscard() { discards++; },
       onRefreshRequired() { refreshes++; },
-      async onBatch(table) {
+      async onBatch(table, _cursor, context) {
+        if (context.serverTiming && deliveryStages.length < plan.batches * plan.subscriptions)
+          deliveryStages.push({ stream: index, receivedAt: Date.now(), samples: context.serverTiming });
         if (plan.slowMs && index === plan.subscriptions-1 && Date.now() >= state.slowAt) {
           state.pauses++; state.slowAt=Date.now()+plan.slowEveryMs;
           await sleep(plan.slowMs);
@@ -134,13 +142,21 @@ async function main() {
         const schema=new Schema(inferred.schema.fields.map(field=>field.clone({nullable:true})));
         const table=new Table(inferred.batches.map(batch=>new RecordBatch(schema,batch.data)));
         const body=new Uint8Array(tableToIPC(table,'stream'));
+        const preparedAt = performance.now();
         sent.push(Date.now()); await write('producer.json',sent); issued+=plan.size;
         // A missing/ambiguous acknowledgement terminates this phase. No POST retry.
+        const fetchAt = performance.now();
         const response=await pool.fetch(config.ingestEndpoint+'/ingest/'+config.ingestToken,
-          {method:'POST',headers:{'content-type':'application/vnd.apache.arrow.stream'},body});
+          {method:'POST',headers:{'content-type':'application/vnd.apache.arrow.stream',
+            ...(config.serverTiming === true ? {'x-boilstream-timing':'1'} : {})},body});
+        const headersAt = performance.now();
         assert.equal(response.status,200,'ingestion refused');
         const ack=JSON.parse(await response.text());
         assert.equal(ack.status,'success'); assert.equal(ack.rows,plan.size);
+        const acknowledgedAt = performance.now();
+        requestStages.push({ batch, serverOperation: response.headers.get('x-boilstream-diagnostic-id'),
+          clientFileMs: fetchAt - preparedAt, headersMs: headersAt - fetchAt,
+          responseBodyMs: acknowledgedAt - headersAt, fetchToAckMs: acknowledgedAt - fetchAt });
         acknowledgements.push(Date.now()-sent.at(-1)); accepted+=plan.size; batch++;
       }
       assert.ok(Date.now()<deadline+60000,'producer deadline'); await sleep(10);
@@ -169,9 +185,12 @@ async function main() {
       acknowledgementMs:distribution(acknowledgements),deliveryMs:distribution(delivery),slowDeliveryMs:distribution(slowDelivery),
       exact:true,disposed:true})+'\n');
   } finally {
+    timingChannel.unsubscribe(captureTiming);
     stopping=true; for (const state of states) state.consumer?.close();
     await Promise.allSettled(states.map(state=>state.run));
     await observation; await pool.close();
+    await write(`request-timing-${plan.index}.json`, { requests: requestStages, transport: transportStages,
+      delivery: deliveryStages });
   }
 }
 main().catch(async error=>{
