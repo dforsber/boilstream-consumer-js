@@ -74,7 +74,8 @@ test('binary IPC accepts unaligned byte views without losing int64 precision', (
 });
 
 test('binary timing is paired with its exact batch and cancellation waits for commit', async () => {
-  const sample={row_start:0,rows:3,ingress_to_publication_us:123,publication_to_enqueue_us:45};
+  const sample={row_start:0,rows:3,ingress_to_publication_us:123,publication_to_enqueue_us:45,
+    pipeline_us:[10,20,30,10,20,20,13,20,25]};
   const timing=new TextEncoder().encode(JSON.stringify({version:1,cursor:'r1.next',samples:[sample]}));
   const bytes=join(frame(1,schema, 'r1.base'),frame(5),frame(7,timing),frame(4,ipc,'r1.next'),frame(4,ipc,'r1.later'));
   let calls=0, client, commit, entered;
@@ -93,6 +94,23 @@ test('binary timing is paired with its exact batch and cancellation waits for co
   client.close(); assert.equal(client.cursor,'r1.base');
   commit();await running;
   assert.equal(calls,1);assert.equal(client.cursor,'r1.next');
+});
+
+test('optional pipeline attribution rejects missing time and invalid boundaries before applying data', async () => {
+  for (const pipeline_us of [null, [], [1,2,3,4,5,6,7,8,-1], [1,2,3,4,5,6,7,8,1.5],
+    [1,2,3,4,5,6,7,8,Number.MAX_SAFE_INTEGER], [10,20,30,10,20,20,13,1,1],
+    [10,20,30,10,20,20,14,20,24]]) {
+    const sample={row_start:0,rows:3,ingress_to_publication_us:123,publication_to_enqueue_us:45,pipeline_us};
+    const timing=new TextEncoder().encode(JSON.stringify({version:1,cursor:'r1.next',samples:[sample]}));
+    const bytes=join(frame(1,schema,'r1.base'),frame(7,timing),frame(4,ipc,'r1.next'));
+    let applied=0, client;
+    client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+      cursor:'r1.base',serverTiming:true,fetch:async()=>response(bytes,7),
+      onBatch:()=>{applied++;client.close();},
+    }));
+    await assert.rejects(client.run(),{code:'invalid_timing'});
+    assert.equal(applied,0);assert.equal(client.cursor,undefined);
+  }
 });
 
 test('binary negotiation mismatch refuses data and invalidates the generation', async () => {

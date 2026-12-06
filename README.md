@@ -360,10 +360,20 @@ then receives optional `context.serverTiming` samples, each containing
 `row_start`, `rows`, `ingress_to_publication_us`, and `publication_to_enqueue_us`.
 Row offsets index the decoded batch, including gaps for untimed producer groups.
 Durations use one owning server's monotonic clock: HTTP arrival to committed
-publication, then to the SSE output queue. They exclude subsequent socket/network
+publication, then to output-slot admission just before private framing/enqueue.
+They exclude subsequent socket/network
 and browser time. They are diagnostic measurements, not authority or durable data.
 
-The opt-in wire extension is an `event: timing` with **no SSE id**, immediately
+New servers may also include `pipeline_us`: nine durations for ingress→router,
+persistence sink queue, writer admission/decode/queue, scope queue, publication
+planning, planned→local commit, publication confirmation, completion observation,
+and fanout→enqueue. The first seven partition ingress→publication; the last two
+partition publication→enqueue. The SDK rejects incomplete or overlapping
+partitions (allowing integer microsecond rounding). This optional field is absent
+when the server cannot provide a complete timeline; absence never means zero time.
+
+Binary responses carry timing as kind7 JSON. SSE responses use `event: timing`
+with **no SSE id**. Both place diagnostics immediately
 preceding its live `batch` in the same server queue item. Its JSON is
 `{"version":1,"cursor":"r1.…","samples":[…]}`. The SDK validates the matching cursor,
 nonoverlapping row ranges, safe nonnegative integer durations, at most 64 samples

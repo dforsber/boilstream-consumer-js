@@ -299,6 +299,18 @@ export class BoilStreamSnapshotConsumer {
                     sample.rows === 0 || sample.row_start < end ||
                     !Number.isSafeInteger(sample.row_start + sample.rows) ||
                     !Number.isSafeInteger(sample.ingress_to_publication_us + sample.publication_to_enqueue_us)) fail('invalid_timing');
+                const phases = sample.pipeline_us;
+                if (phases !== undefined) {
+                  if (!Array.isArray(phases) || phases.length !== 9 ||
+                      !phases.every(value => Number.isSafeInteger(value) && value >= 0)) fail('invalid_timing');
+                  let before = 0;
+                  for (let i = 0; i < 7; i++) before += phases[i];
+                  const after = phases[7] + phases[8];
+                  const firstGap = sample.ingress_to_publication_us - before;
+                  const lastGap = sample.publication_to_enqueue_us - after;
+                  if (!Number.isSafeInteger(before) || !Number.isSafeInteger(after) ||
+                      firstGap < 0 || firstGap > 6 || lastGap < 0 || lastGap > 1) fail('invalid_timing');
+                }
                 end = sample.row_start + sample.rows;
               }
               continue;

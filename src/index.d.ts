@@ -34,6 +34,8 @@ export interface ServerTimingSample {
   rows: number;
   ingress_to_publication_us: number;
   publication_to_enqueue_us: number;
+  /** Optional nine-part partition; order is documented under live server timing. */
+  pipeline_us?: [number, number, number, number, number, number, number, number, number];
 }
 
 /** Experimental snapshot client; requires explicit binary v1 or SSE v2 negotiation. */
