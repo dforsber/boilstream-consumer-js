@@ -79,7 +79,9 @@ async function main() {
       onRefreshRequired() { refreshes++; },
       async onBatch(table, _cursor, context) {
         if (context.serverTiming && deliveryStages.length < plan.batches * plan.subscriptions)
-          deliveryStages.push({ stream: index, receivedAt: Date.now(), samples: context.serverTiming });
+          deliveryStages.push({ stream: index, receivedAt: Date.now(),
+            samples: context.serverTiming.map(sample => ({ ...sample,
+              firstSequence: Number(table.get(sample.row_start).sequence) })) });
         if (plan.slowMs && index === plan.subscriptions-1 && Date.now() >= state.slowAt) {
           state.pauses++; state.slowAt=Date.now()+plan.slowEveryMs;
           await sleep(plan.slowMs);

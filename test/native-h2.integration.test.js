@@ -571,6 +571,8 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
         assert.ok(timings.requests.every(row=>row.fetchToAckMs>=row.headersMs && row.clientFileMs>=0));
         assert.ok(timings.delivery.length>0);
         assert.ok(timings.delivery.every(row=>row.samples[0].ingress_to_publication_us===100));
+        assert.ok(timings.delivery.every(row=>row.samples.every(sample=>
+          Number.isSafeInteger(sample.firstSequence) && sample.firstSequence>=0 && sample.firstSequence<40)));
         assert.ok(!JSON.stringify(timings).includes(token));
       }
     }
