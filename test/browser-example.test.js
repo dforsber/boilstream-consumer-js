@@ -1,3 +1,4 @@
+import { binaryEvent, binaryHeaders } from './binary-wire.js';
 // Drive the shipped page and its real SDK, with an independent Arrow wire encoder.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -10,7 +11,7 @@ import { serveExample } from '../examples/serve.mjs';
 const token = 'a'.repeat(64);
 const encode = values => Buffer.from(tableToIPC(tableFromArrays({ value: values }), 'stream')).toString('base64');
 const schema = Buffer.from(tableToIPC(tableFromArrays({ value: [11, null, 11] }).slice(0, 0), 'stream')).toString('base64');
-const frame = (kind, data, id) => `event: ${kind}\n${id ? `id: ${id}\n` : ''}data: ${data}\n\n`;
+const frame = binaryEvent;
 for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
   test(`${name}: shipped demo stages, commits, resumes, refreshes and fails closed`, { timeout: 30000 }, async t => {
     const requests = [], closed = [], closing = []; let current;
@@ -18,7 +19,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
       if (req.url !== '/stream/v2') return serveExample(req, res);
       requests.push({ url: req.url, authorization: req.headers.authorization, cursor: req.headers['last-event-id'] });
       const index = requests.length; closing.push(new Promise(resolve => res.on('close', () => { closed.push(index); resolve(); })));
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '2' });
+      res.writeHead(200, binaryHeaders);
       current = res;
       res.write(frame('schema', schema, req.headers['last-event-id']));
       if (!req.headers['last-event-id']) res.write(frame('snapshot', encode([11, null, 11])));
@@ -37,7 +38,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
     await page.waitForFunction(() => document.querySelector('#status').textContent === 'staging snapshot');
     assert.equal(await page.locator('#rows').textContent(), '0');
     assert.equal(await page.locator('#cursor').textContent(), 'none');
-    current.write(frame('snapshot-complete', '{}', 'r1.base') + frame('batch', encode([23]), 'r1.live'));
+    current.write(Buffer.concat([frame('snapshot-complete', '{}', 'r1.base'), frame('batch', encode([23]), 'r1.live')]));
     await page.waitForFunction(() => document.querySelector('#rows').textContent === '4');
     assert.deepEqual(JSON.parse(await page.locator('#preview').textContent()), [{value:11},{value:null},{value:11},{value:23}]);
     assert.equal(await page.locator('#cursor').textContent(), 'r1.live');

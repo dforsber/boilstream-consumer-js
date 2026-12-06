@@ -17,7 +17,7 @@ const upstream = new URL(SERVER_URL);
 assert.equal(upstream.protocol, 'https:');
 const server = createServer((req, res) => {
   if (req.url !== '/stream/v2' || req.method !== 'GET') return serveExample(req, res);
-  const headers = { accept: 'text/event-stream' };
+  const headers = { accept: req.headers.accept ?? 'application/vnd.boilstream.arrow-stream' };
   for (const name of ['authorization', 'last-event-id']) if (req.headers[name]) headers[name] = req.headers[name];
   const request = https.request(new URL('/stream/v2', upstream), { headers, rejectUnauthorized: true }, response => {
     res.writeHead(response.statusCode, response.headers); response.pipe(res);

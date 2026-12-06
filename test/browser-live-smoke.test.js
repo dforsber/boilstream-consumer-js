@@ -1,3 +1,4 @@
+import { binaryEvent, binaryHeaders } from './binary-wire.js';
 // Exercise the live-smoke command and its verified-TLS proxy using a local wire
 // fixture. This validates the example harness, not BoilStream native ingestion.
 import assert from 'node:assert/strict';
@@ -20,14 +21,14 @@ test('live example command preserves v2 headers through a trusted TLS proxy', { 
   const token = 'b'.repeat(64), ingestToken = 'c'.repeat(64);
   const table = tableFromArrays({ value: [11, null, 11] });
   const ipc = value => Buffer.from(tableToIPC(value, 'stream')).toString('base64');
-  const event = (kind, data, id) => `event: ${kind}\n${id ? `id: ${id}\n` : ''}data: ${data}\n\n`;
+  const event = binaryEvent;
   let stream, authorization, rows;
   const server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, async (req, res) => {
     if (req.url === '/stream/v2') {
       authorization = req.headers.authorization;
       stream = res;
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '2' });
-      res.write(event('schema', ipc(table.slice(0,0))) + event('snapshot', ipc(table)) + event('snapshot-complete', '{}', 'r1.base'));
+      res.writeHead(200, binaryHeaders);
+      res.write(Buffer.concat([event('schema', ipc(table.slice(0,0))), event('snapshot', ipc(table)), event('snapshot-complete', '{}', 'r1.base')]));
     } else if (req.url === `/ingest/${ingestToken}` && req.method === 'POST') {
       const chunks = []; for await (const chunk of req) chunks.push(chunk);
       rows = tableFromIPC(Buffer.concat(chunks)).numRows;

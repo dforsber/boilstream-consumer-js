@@ -1,3 +1,4 @@
+import { binaryEvent, binaryHeaders } from './binary-wire.js';
 import { test } from 'node:test';
 import { channel } from 'node:diagnostics_channel';
 import assert from 'node:assert/strict';
@@ -292,23 +293,24 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
 }
 
 if (!process.env.SSE_TEST_UNTRUSTED) {
-  test('the subscription manager, actual snapshot SDK and two ingesters share one H2 connection with exact rows', { timeout: 5000 }, async t => {
+  for (const format of ['binary', 'sse']) test(`${format}: the subscription manager, actual snapshot SDK and two ingesters share one H2 connection with exact rows`, { timeout: 5000 }, async t => {
     const { BoilStreamSnapshotConsumer, BoilStreamSubscriptions } = await import('boilstream-consumer');
     const { tableFromArrays, tableToIPC, tableFromIPC } = await import('apache-arrow');
     const tokens = [token, 'b'.repeat(64)], live = new Map(), applied = [[], []], admitted = [];
     let discards = 0, refreshes = 0, runError;
     const encode = rows => Buffer.from(tableToIPC(tableFromArrays({ value: new Float64Array(rows) }), 'stream')).toString('base64');
     const schema = Buffer.from(tableToIPC(tableFromArrays({ value: new Float64Array([0]) }).slice(0, 0), 'stream')).toString('base64');
-    const frame = (kind, data, cursor) => `event: ${kind}\n${cursor ? `id: ${cursor}\n` : ''}data: ${data}\n\n`;
+    const frame = format === 'binary' ? binaryEvent : (kind, data, cursor) => `event: ${kind}\n${cursor ? `id: ${cursor}\n` : ''}data: ${data}\n\n`;
     const f = await fixture(t, { handle(stream, headers) {
       if (headers[':path'] === '/stream/v2/owner') {
         stream.respond({ ':status': 200, 'content-type': 'application/json' });
         stream.end(JSON.stringify({ protocol: 'boilstream-http-stream-route-v1', endpoint: f.origin }));
       } else if (headers[':path'] === '/stream/v2') {
         const identity = headers.authorization.slice('Bearer '.length), index = tokens.indexOf(identity);
-        stream.respond({ ':status': 200, 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '2' });
+        assert.equal(headers.accept, format === 'binary' ? binaryHeaders['content-type'] : 'text/event-stream');
+        stream.respond({ ':status': 200, ...(format === 'binary' ? binaryHeaders : { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '2' }) });
         live.set(identity, stream);
-        stream.write(frame('schema', schema) + frame('snapshot', encode([index])) + frame('snapshot-complete', '{}', `r1.base${index}`));
+        for (const part of [frame('schema', schema), frame('snapshot', encode([index])), frame('snapshot-complete', '{}', `r1.base${index}`)]) stream.write(part);
       } else {
         const identity = headers[':path'].slice('/ingest/'.length), chunks = [];
         stream.on('data', chunk => chunks.push(chunk));
@@ -328,7 +330,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       subscription(topic) {
         const index=Number(topic);
         return {url:`${f.origin}/stream/v2`,options:{
-          fetch:pool.fetch, ownerRouting:{allowedOrigins:[]}, getToken:()=>tokens[index],
+          format, fetch:pool.fetch, ownerRouting:{allowedOrigins:[]}, getToken:()=>tokens[index],
           onSnapshotStart() {}, onSnapshot:table=>applied[index].push(...table.getChild('value')),
           onSnapshotComplete() {}, onSnapshotDiscard() {discards++;}, onRefreshRequired() {refreshes++;},
           onBatch:table=>{
@@ -434,16 +436,16 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     const table = tableFromArrays({ worker: BigInt64Array.of(1n), sequence: BigInt64Array.of(2n), value: BigInt64Array.of(1000002n) });
     const ipc = Buffer.from(tableToIPC(table, 'stream')).toString('base64');
     const schema = Buffer.from(tableToIPC(table.slice(0,0), 'stream')).toString('base64');
-    const frame = (kind, data, cursor) => `event: ${kind}\n${cursor ? `id: ${cursor}\n` : ''}data: ${data}\n\n`;
+    const frame = binaryEvent;
     const f = await fixture(t, { handle(stream, headers) {
       if (headers[':path'] === '/stream/v2/owner') {
         stream.respond({ ':status':200, 'content-type':'application/json' });
         stream.end(JSON.stringify({protocol:'boilstream-http-stream-route-v1',endpoint:f.origin}));
       } else {
-        stream.respond({ ':status':200, 'content-type':'text/event-stream', 'x-boilstream-sse-version':'2' });
+        stream.respond({ ':status':200, ...binaryHeaders });
         const cursor = headers['last-event-id'];
         stream.write(frame('schema',schema,cursor));
-        stream.write(cursor ? frame('batch',ipc,'r1.next') : frame('snapshot',ipc)+frame('snapshot-complete','{}','r1.base'));
+        stream.write(cursor ? frame('batch',ipc,'r1.next') : Buffer.concat([frame('snapshot',ipc),frame('snapshot-complete','{}','r1.base')]));
       }
     } });
     async function probe(mode, expectedRows, cursor) {
@@ -490,8 +492,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       const schema=new Schema(inferred.schema.fields.map(field=>field.clone({nullable:true})));
       return new Table(inferred.batches.map(batch=>new RecordBatch(schema,batch.data)));
     };
-    const frame = (kind, table, cursor) => `event: ${kind}\n${cursor?`id: ${cursor}\n`:''}data: ${
-      table===null?'{}':Buffer.from(tableToIPC(table,'stream')).toString('base64')}\n\n`;
+    const frame = (kind, table, cursor) => binaryEvent(kind, table === null ? undefined : tableToIPC(table,'stream'), cursor);
     for (const fault of [null,'row','ack']) {
       const directory=await mkdtemp(join(tmpdir(),'sse-soak-'));t.after(()=>rm(directory,{recursive:true,force:true}));
       await writeFile(join(directory,'control.json'),JSON.stringify({start:false,stop:false}));
@@ -514,15 +515,15 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
             const wire=fault==='row'?arrow(incoming.map(row=>({...row,value:999n}))):table;
             for (const subscriber of streams) {
               if (timingStreams.has(subscriber) && headers['x-boilstream-timing'] === '1')
-                subscriber.write('event: timing\ndata: '+JSON.stringify({version:1,cursor:'r1.'+rows.length,
-                  samples:[{row_start:0,rows:table.numRows,ingress_to_publication_us:100,publication_to_enqueue_us:20}]})+'\n\n');
+                subscriber.write(binaryEvent('timing', JSON.stringify({version:1,cursor:'r1.'+rows.length,
+                  samples:[{row_start:0,rows:table.numRows,ingress_to_publication_us:100,publication_to_enqueue_us:20}]})));
               subscriber.write(frame('batch',wire,'r1.'+rows.length));
             }
             stream.respond({':status':200,'x-boilstream-diagnostic-id':String(posts)});
             stream.end(JSON.stringify({status:'success',rows:table.numRows}));
           });
         } else {
-          stream.respond({':status':200,'content-type':'text/event-stream','x-boilstream-sse-version':'2'});
+          stream.respond({':status':200,...binaryHeaders});
           const cursor=headers['last-event-id'];
           stream.write(frame('schema',arrow([{worker:0n,sequence:0n,value:0n}]).slice(0,0),cursor));
           if (!cursor) {
@@ -532,7 +533,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
             const replay=rows.slice(Number(cursor.slice(3)));
             if (replay.length) stream.write(frame('batch',arrow(replay),'r1.'+rows.length));
           }
-          const heartbeat=setInterval(()=>stream.write('event: heartbeat\ndata: \n\n'),10);
+          const heartbeat=setInterval(()=>stream.write(binaryEvent('heartbeat')),10);
           if (headers['x-boilstream-timing'] === '1') timingStreams.add(stream);
           streams.add(stream);stream.on('close',()=>{clearInterval(heartbeat);streams.delete(stream);});
         }

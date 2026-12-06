@@ -29,7 +29,7 @@ const cleanup = [];
 const resources = { after: remove => cleanup.push(remove) };
 const version = browser => (browser.browser?.() ?? browser).version();
 const files = new Map([
-  ...['index', 'consumer', 'decoder', 'snapshot-consumer', 'stream-routing', 'subscriptions'].map(name => [`/src/${name}.js`, new URL(`../src/${name}.js`, import.meta.url)]),
+  ...['index', 'consumer', 'decoder', 'snapshot-consumer', 'binary-frame', 'stream-routing', 'subscriptions'].map(name => [`/src/${name}.js`, new URL(`../src/${name}.js`, import.meta.url)]),
   ...['index', 'parse', 'errors'].map(name => [`/parser/${name}.js`, new URL(`../node_modules/eventsource-parser/dist/${name}.js`, import.meta.url)]),
   ['/flechette.mjs', new URL('../node_modules/@uwdata/flechette/dist/flechette.mjs', import.meta.url)],
 ]);
@@ -77,12 +77,18 @@ const proxy = createServer((req, res) => {
         if (cut) return;
         pending = Buffer.concat([pending, chunk]);
         if (pending.length > 1024 * 1024) { res.destroy(new Error('fixture frame limit')); stream.close(); return; }
-        let end;
-        while ((end = pending.indexOf('\n\n')) !== -1) {
-          const frame = pending.subarray(0, end + 2);
-          pending = pending.subarray(end + 2);
+        // Preserve exact server bytes, cutting only after a complete binary
+        // frame. This proxy injects transport failure; it never creates data.
+        while (pending.length >= 16) {
+          assert.equal(pending.subarray(0,4).toString(), 'BSF1');
+          const padded = size => (size + 7) & ~7;
+          const length = 16 + padded(pending.readUInt16BE(6)) + padded(pending.readUInt32BE(8));
+          assert.ok(length <= 1024 * 1024, 'fixture frame limit');
+          if (pending.length < length) break;
+          const frame = pending.subarray(0, length);
+          pending = pending.subarray(length);
           res.write(frame);
-          if (frame.toString().startsWith(`event: ${cutKind}\n`)) {
+          if (frame[4] === (cutKind === 'snapshot' ? 2 : 1)) {
             cut = true; interrupted++; res.end(); stream.close(); return;
           }
         }

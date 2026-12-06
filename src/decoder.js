@@ -1,5 +1,5 @@
 /**
- * Arrow IPC decoder — base64 SSE data to flechette Table.
+ * Arrow IPC decoder — binary streams or base64 SSE to Flechette Table.
  *
  * Works in both Node.js and browsers.
  */
@@ -21,6 +21,17 @@ export function decodeArrowIPC(base64Data, options = {}) {
     typeof Buffer !== "undefined"
       ? new Uint8Array(Buffer.from(base64Data, "base64"))
       : Uint8Array.from(atob(base64Data), (c) => c.charCodeAt(0));
+  return decodeBinaryArrowIPC(bytes, options);
+}
+
+/** Decode a complete binary IPC stream, preserving exact numeric extraction. */
+export function decodeBinaryArrowIPC(input, options = {}) {
+  if (!(input instanceof Uint8Array) || input.length < 16 || input.length > 16 * 1024 * 1024) {
+    throw new Error("Invalid or oversized Arrow bytes");
+  }
+  // Flechette constructs typed-array views. A network chunk can begin at any
+  // offset: copy only when alignment requires it, never for an aligned view.
+  const bytes = input.byteOffset % 8 === 0 ? input : Uint8Array.from(input);
   // The server sends one complete modern IPC stream per event. Flechette can
   // interpret arbitrary/truncated bytes as an empty table; do not acknowledge
   // that as a successfully decoded event. Require framing and a real schema.

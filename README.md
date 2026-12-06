@@ -196,12 +196,21 @@ checking disabled: flechette 2.7.1 currently declares an untyped `getFactory`
 member. Keep that upstream typing limitation visible when upgrading the decoder.
 
 
-## Experimental snapshot client (SSE v2)
+## Experimental snapshot client (binary Arrow or SSE)
 
-`BoilStreamSnapshotConsumer` requires the new server `/stream/v2` endpoint and an
-explicit `x-boilstream-sse-version: 2` response. It refuses the legacy endpoint.
-The reliable preview is qualified locally against server main `389f80212`; this
-export does not declare SSE GA. No npm publication is included.
+`BoilStreamSnapshotConsumer` uses `/stream/v2` with binary Arrow by default:
+`Accept: application/vnd.boilstream.arrow-stream`, matching response content type,
+and `x-boilstream-stream-version: 1`. Set `format: 'sse'` for older servers; that
+mode requires `text/event-stream` and `x-boilstream-sse-version: 2`. There is no
+silent format downgrade. The legacy endpoint is refused. This remains a preview;
+no npm publication or production capacity claim is included.
+
+Binary frames carry complete Arrow IPC streams plus bounded cursor/control metadata.
+The SDK decodes IPC directly with Flechette, without base64. It parses one frame at
+a time and awaits application callbacks before consuming further frames. Contiguous
+aligned payloads remain byte views; fragmentation or unaligned network views can
+require a bounded copy. `decodeBinaryArrowIPC(bytes)` also exposes the decoder.
+The default and maximum `maxArrowBytes` is 16MiB; lower it for smaller workloads.
 
 ```js
 import { BoilStreamSnapshotConsumer } from 'boilstream-consumer';
@@ -253,11 +262,13 @@ Keep renewed tokens in the provider's own session state. Two consecutive 401
 responses stop the client. TLS verification remains enabled; redirects are refused,
 credentials/cookies are omitted, and endpoint queries/userinfo are rejected.
 For cross-origin deployments allow Authorization and Last-Event-ID in preflight
-and expose `x-boilstream-sse-version` on responses, including CORS on error responses.
+and expose `x-boilstream-stream-version` (binary) or `x-boilstream-sse-version`
+(SSE) on responses, including CORS on error responses.
 
 Defaults: eight consecutive retries without committed progress, jittered backoff
-from 500ms to 30s, 30s per token/network read, 24MiB maximum partial event text,
-16MiB decoded IPC payload, and 256 queued events per bounded parser feed. Retry
+from 500ms to 30s, 30s per token/network read, 16MiB IPC payload, and one binary frame decoded
+before each application callback. SSE compatibility permits 24MiB partial event
+text and 256 queued events per bounded parser feed. Retry
 hints are capped. Successful application commits reset the retry budget. Protocol,
 decode and permanent HTTP failures invalidate state instead of reconnecting.
 Legacy and v2 accept complete modern Arrow IPC streams; malformed base64, missing

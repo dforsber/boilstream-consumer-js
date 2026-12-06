@@ -1,3 +1,4 @@
+import { binaryEvent, binaryHeaders } from './binary-wire.js';
 // SDK composition fixture. It models owner metadata and Arrow wire frames;
 // actual server authentication/storage is qualified by server.browser.mjs.
 import assert from 'node:assert/strict';
@@ -12,7 +13,7 @@ import { trustedBrowser } from './browser-trust.mjs';
 
 const encode = rows => Buffer.from(tableToIPC(tableFromArrays({ value: Float64Array.from(rows) }), 'stream'));
 const schema = Buffer.from(tableToIPC(tableFromArrays({ value: Float64Array.of(0) }).slice(0, 0), 'stream')).toString('base64');
-const frame = (kind, data, cursor) => `event: ${kind}\n${cursor ? `id: ${cursor}\n` : ''}data: ${data}\n\n`;
+const frame = binaryEvent;
 async function listen(server) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -49,7 +50,7 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
         'access-control-allow-origin': appOrigin,
         'access-control-allow-methods': 'GET,POST,OPTIONS',
         'access-control-allow-headers': 'authorization,last-event-id,content-type,accept',
-        'access-control-expose-headers': 'x-boilstream-sse-version',
+        'access-control-expose-headers': 'x-boilstream-stream-version',
       };
       const respond = (status, data, extra = {}) => {
         stream.respond({ ':status': status, ...cors, ...extra });
@@ -71,13 +72,13 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
       } else if (owners[topic] !== owner) {
         respond(421, JSON.stringify({ error: 'wrong_owner' }), { 'content-type': 'application/json' });
       } else if (path === '/stream/v2') {
-        respond(200, undefined, { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '2' });
+        respond(200, undefined, binaryHeaders);
         live.set(topic, { stream, owner });
         maximum[owner] = Math.max(maximum[owner], [...live.values()].filter(value => value.owner === owner).length);
         stream.once('close', () => { if (live.get(topic)?.stream === stream) live.delete(topic); });
         stream.write(frame('schema', schema, headers['last-event-id']));
         if (!headers['last-event-id']) {
-          stream.write(frame('snapshot', encode([topic]).toString('base64')) + frame('snapshot-complete', '{}', `r1.base${topic}`));
+          stream.write(Buffer.concat([frame('snapshot', encode([topic])), frame('snapshot-complete', '{}', `r1.base${topic}`)]));
         }
       } else if (path.startsWith('/ingest/')) {
         const chunks = [];

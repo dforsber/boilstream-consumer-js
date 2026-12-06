@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { chromium, firefox, webkit } from 'playwright';
+import { binaryEvent, binaryHeaders } from './binary-wire.js';
 import { tableFromArrays, tableToIPC } from 'apache-arrow';
 
 // An independent Arrow implementation creates the wire; browser flechette
@@ -21,7 +22,7 @@ const files = new Map([
   ['/src/index.js', new URL('../src/index.js', import.meta.url)],
   ['/src/consumer.js', new URL('../src/consumer.js', import.meta.url)],
   ['/src/decoder.js', new URL('../src/decoder.js', import.meta.url)],
-  ...['snapshot-consumer','stream-routing','subscriptions'].map(name => [`/src/${name}.js`,new URL(`../src/${name}.js`,import.meta.url)]),
+  ...['snapshot-consumer','binary-frame','stream-routing','subscriptions'].map(name => [`/src/${name}.js`,new URL(`../src/${name}.js`,import.meta.url)]),
   ...['index', 'parse', 'errors'].map(name => [`/parser/${name}.js`, new URL(`../node_modules/eventsource-parser/dist/${name}.js`, import.meta.url)]),
   ['/flechette.mjs', new URL('../node_modules/@uwdata/flechette/dist/flechette.mjs', import.meta.url)],
 ]);
@@ -86,7 +87,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
 }
 
 for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
-  test(`${name}: Fetch v2 CORS, header renewal and interrupted snapshot replacement`, { timeout: 30000 }, async t => {
+  for (const format of ['binary', 'sse']) test(`${name}: ${format} Fetch v2 CORS, header renewal and interrupted snapshot replacement`, { timeout: 30000 }, async t => {
     const app = createServer((req, res) => {
       if (files.has(req.url)) {
         res.writeHead(200, { 'content-type': 'text/javascript' });
@@ -103,7 +104,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
     const rows = Buffer.from(tableToIPC(tableFromArrays({ value: [11, null, 11] }), 'stream')).toString('base64');
     const endpoint = createServer((req, res) => {
       res.setHeader('access-control-allow-origin', appOrigin);
-      res.setHeader('access-control-expose-headers', 'x-boilstream-sse-version');
+      res.setHeader('access-control-expose-headers', 'x-boilstream-sse-version,x-boilstream-stream-version');
       if (req.method === 'OPTIONS') {
         preflights.push(req.headers['access-control-request-headers']);
         res.writeHead(204, { 'access-control-allow-methods': 'GET', 'access-control-allow-headers': 'authorization,last-event-id' });
@@ -111,9 +112,12 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
       }
       requests.push({ path: req.url, authorization: req.headers.authorization, cursor: req.headers['last-event-id'], origin: req.headers.origin });
       if (requests.length === 1) { res.writeHead(401); res.end(); return; }
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '2' });
-      const partial = frame('schema', empty) + frame('snapshot', rows);
-      res.end(requests.length === 2 ? partial : partial + frame('snapshot-complete', '{}', 'r1.base') + frame('batch', rows, 'r1.live'));
+      assert.equal(req.headers.accept, format === 'binary' ? binaryHeaders['content-type'] : 'text/event-stream');
+      res.writeHead(200, format === 'binary' ? binaryHeaders : { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '2' });
+      const event = format === 'binary' ? binaryEvent : frame;
+      const parts = [event('schema', empty), event('snapshot', rows)];
+      if (requests.length !== 2) parts.push(event('snapshot-complete', '{}', 'r1.base'), event('batch', rows, 'r1.live'));
+      res.end(format === 'binary' ? Buffer.concat(parts) : parts.join(''));
     });
     endpoint.listen(0, '127.0.0.1'); await once(endpoint, 'listening');
     t.after(async () => {
@@ -122,10 +126,11 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
     const browser = await engine.launch(); t.after(() => browser.close());
     const page = await browser.newPage();
     await page.goto(appOrigin);
-    const result = await page.evaluate(async url => {
+    const result = await page.evaluate(async ({url, format}) => {
       const { BoilStreamSnapshotConsumer } = await import('/src/index.js');
       const active = [], renewals = []; let staged = [], starts = 0, discards = 0, renewed = false;
       const c = new BoilStreamSnapshotConsumer(url, {
+        format,
         getToken: ({ unauthorized }) => { renewals.push(unauthorized); renewed ||= unauthorized; return (renewed ? 'b' : 'a').repeat(64); },
         onSnapshotStart: () => { starts++; staged = []; },
         onSnapshot: async table => { await Promise.resolve(); staged.push(...table.getChild('value')); },
@@ -137,7 +142,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
       });
       try { await c.run(); } catch (error) { return { error: error.code }; }
       return { active, starts, discards, cursor: c.cursor, renewals };
-    }, `http://127.0.0.1:${endpoint.address().port}/stream/v2`);
+    }, {url: `http://127.0.0.1:${endpoint.address().port}/stream/v2`, format});
     assert.equal(result.error, undefined, JSON.stringify({ result, preflights, requests: requests.length }));
     assert.deepEqual(result, { active: [11, null, 11, 11, null, 11], starts: 2, discards: 1, cursor: 'r1.live', renewals: [false, true, false] });
     assert.ok(preflights.length >= 1 && preflights.every(value => value.includes('authorization')));

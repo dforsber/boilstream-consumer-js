@@ -6,6 +6,7 @@ const seed = 'https://seed.example/stream/v2';
 const owner = 'https://owner.example';
 const token = 'a'.repeat(64);
 const options = overrides => ({
+  format: 'sse', // Explicit legacy-wire coverage. Binary has its own framing tests.
   getToken: () => token,
   onSnapshotStart() {}, onSnapshot() {}, onSnapshotComplete() {},
   onSnapshotDiscard() {}, onBatch() {}, onRefreshRequired() {},

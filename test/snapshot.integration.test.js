@@ -15,6 +15,7 @@ const event = (kind, data = '', id) => `event: ${kind}\r\n${id === undefined ? '
 const initial = event('schema', schema) + event('snapshot', ipc) + event('snapshot-complete', '{}', 'r1.base');
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const defaults = overrides => ({
+  format: 'sse', // Explicit legacy-wire coverage. Binary has its own framing tests.
   getToken: () => TOKEN, onSnapshotStart() {}, onSnapshot() {}, onSnapshotComplete() {},
   onSnapshotDiscard() {}, onBatch() {}, onRefreshRequired() {},
   retryMinMs: 1, retryMaxMs: 2, ioTimeoutMs: 1000, maxRetries: 2, ...overrides,

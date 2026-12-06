@@ -26,6 +26,7 @@ export declare class BoilStreamConsumer {
   close(): void;
 }
 export declare function decodeArrowIPC(base64Data: string, options?: ExtractionOptions): Table;
+export declare function decodeBinaryArrowIPC(bytes: Uint8Array, options?: ExtractionOptions): Table;
 
 /** Opt-in live measurements on one server clock; absent for historical replay. */
 export interface ServerTimingSample {
@@ -35,8 +36,12 @@ export interface ServerTimingSample {
   publication_to_enqueue_us: number;
 }
 
-/** Experimental v2 client; requires a server explicitly advertising SSE v2. */
+/** Experimental snapshot client; requires explicit binary v1 or SSE v2 negotiation. */
 export interface SnapshotConsumerOptions {
+  /** Binary Arrow is the default. Select SSE explicitly for legacy servers. */
+  format?: 'binary' | 'sse';
+  /** Maximum binary Arrow payload; defaults to 16 MiB. Checked before buffering. */
+  maxArrowBytes?: number;
   /** Discover before each attempt. HTTPS origins are exact, canonical trust entries;
    * the constructor's origin is also trusted. Omit to keep manual endpoint routing. */
   ownerRouting?: { allowedOrigins: readonly string[] };

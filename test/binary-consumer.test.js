@@ -1,0 +1,107 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { tableFromArrays, tableToIPC } from 'apache-arrow';
+import { BoilStreamSnapshotConsumer, decodeBinaryArrowIPC } from '../src/index.js';
+import { BINARY_CONTENT_TYPE, BINARY_VERSION_HEADER } from '../src/binary-frame.js';
+
+const table = tableFromArrays({ value: BigInt64Array.from([9007199254740993n, -7n, 9007199254740993n]) });
+const ipc = tableToIPC(table, 'stream'), schema = tableToIPC(table.slice(0, 0), 'stream');
+const pad = n => (n + 7) & ~7;
+function frame(kind, payload = new Uint8Array(), cursor = '') {
+  const id = new TextEncoder().encode(cursor);
+  const bytes = new Uint8Array(16 + pad(id.length) + pad(payload.length));
+  const view = new DataView(bytes.buffer);
+  bytes.set([66,83,70,49,kind,0]); view.setUint16(6,id.length); view.setUint32(8,payload.length);
+  bytes.set(id,16); bytes.set(payload,16+pad(id.length)); return bytes;
+}
+const join = (...parts) => {
+  const bytes = new Uint8Array(parts.reduce((n,p) => n+p.length,0));
+  let offset=0; for(const part of parts){bytes.set(part,offset);offset+=part.length;} return bytes;
+};
+function response(bytes, chunkSize) {
+  let offset = 0;
+  return new Response(new ReadableStream({ pull(controller) {
+    if(offset===bytes.length) {controller.close();return;}
+    const end=Math.min(offset+chunkSize,bytes.length);
+    controller.enqueue(bytes.subarray(offset,end));offset=end;
+  }}), {headers:{'content-type':BINARY_CONTENT_TYPE,[BINARY_VERSION_HEADER]:'1'}});
+}
+const options = overrides => ({getToken:()=> 'a'.repeat(64),
+  onSnapshotStart(){},onSnapshot(){},onSnapshotComplete(){},onSnapshotDiscard(){},
+  onBatch(){},onRefreshRequired(){}, maxRetries:0,...overrides});
+
+test('default binary negotiation keeps snapshot, exact Arrow values and committed cursor semantics', async () => {
+  const bytes=join(frame(1,schema),frame(2,ipc),frame(3,undefined,'r1.base'),frame(4,ipc,'r1.next'));
+  for(const size of [1,3,7,16,24,64,1024,bytes.length]) {
+    const rows=[], commits=[];let client;
+    client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+      fetch: async (_url, init)=>{
+        assert.equal(init.headers.Accept,BINARY_CONTENT_TYPE);
+        assert.equal(init.headers.Authorization,`Bearer ${'a'.repeat(64)}`);
+        return response(bytes,size);
+      },
+      onSnapshot:t=>rows.push([...t.getChild('value')]),
+      onSnapshotComplete:id=>commits.push(id),
+      onBatch:async(t,id)=>{
+        assert.equal(client.cursor,'r1.base');
+        rows.push([...t.getChild('value')]);
+        await Promise.resolve();commits.push(id);client.close();
+      },
+      onRefreshRequired:()=>assert.fail('valid binary stream required refresh'),
+    }));
+    await client.run();
+    assert.deepEqual(commits,['r1.base','r1.next']);
+    assert.equal(client.cursor,'r1.next');
+    assert.deepEqual(rows,[[9007199254740993n,-7n,9007199254740993n],[9007199254740993n,-7n,9007199254740993n]]);
+  }
+});
+
+test('truncated binary batch never commits and retains the previously applied cursor', async () => {
+  const bytes=join(frame(1,schema),frame(3,undefined,'r1.base'),frame(4,ipc,'r1.next').subarray(0,30));
+  const client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+    fetch:async()=>response(bytes,7),onBatch:()=>assert.fail('incomplete batch delivered'),
+    onRefreshRequired:()=>assert.fail('transport truncation is resumable'),
+  }));
+  await assert.rejects(client.run(),{code:'retry_exhausted'});
+  assert.equal(client.cursor,'r1.base');
+});
+
+test('binary IPC accepts unaligned byte views without losing int64 precision', () => {
+  const offset=new Uint8Array(ipc.length+1);offset.set(ipc,1);
+  assert.deepEqual([...decodeBinaryArrowIPC(offset.subarray(1)).getChild('value')],
+    [9007199254740993n,-7n,9007199254740993n]);
+  assert.throws(()=>decodeBinaryArrowIPC(offset.subarray(1,-1)));
+});
+
+test('binary timing is paired with its exact batch and cancellation waits for commit', async () => {
+  const sample={row_start:0,rows:3,ingress_to_publication_us:123,publication_to_enqueue_us:45};
+  const timing=new TextEncoder().encode(JSON.stringify({version:1,cursor:'r1.next',samples:[sample]}));
+  const bytes=join(frame(1,schema, 'r1.base'),frame(5),frame(7,timing),frame(4,ipc,'r1.next'),frame(4,ipc,'r1.later'));
+  let calls=0, client, commit, entered;
+  const hold=new Promise(resolve=>{commit=resolve;});
+  const started=new Promise(resolve=>{entered=resolve;});
+  client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+    cursor:'r1.base',serverTiming:true,fetch:async()=>response(bytes,bytes.length),
+    onSnapshotStart:()=>assert.fail('resume must not restart snapshot'),
+    onBatch:async(_table,id,{serverTiming})=>{
+      calls++;assert.equal(id,'r1.next');assert.deepEqual(serverTiming,[sample]);
+      entered();await hold;
+    },
+    onRefreshRequired:()=>assert.fail('cancellation must retain committed view'),
+  }));
+  const running=client.run(); await started;
+  client.close(); assert.equal(client.cursor,'r1.base');
+  commit();await running;
+  assert.equal(calls,1);assert.equal(client.cursor,'r1.next');
+});
+
+test('binary negotiation mismatch refuses data and invalidates the generation', async () => {
+  let refreshed=0;
+  const client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+    cursor:'r1.base',fetch:async()=>new Response('event: heartbeat\ndata: \n\n',{
+      headers:{'content-type':'text/event-stream','x-boilstream-sse-version':'2'}}),
+    onRefreshRequired:()=>{refreshed++;},
+  }));
+  await assert.rejects(client.run(),{code:'protocol_mismatch'});
+  assert.equal(client.cursor,undefined);assert.equal(refreshed,1);
+});

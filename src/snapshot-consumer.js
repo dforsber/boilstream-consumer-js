@@ -1,5 +1,6 @@
 import { createParser } from 'eventsource-parser';
-import { decodeArrowIPC } from './decoder.js';
+import { decodeArrowIPC, decodeBinaryArrowIPC } from './decoder.js';
+import { BinaryFrameDecoder, BINARY_CONTENT_TYPE, BINARY_VERSION_HEADER } from './binary-frame.js';
 import { ownerRoutingPolicy, decodeOwnerRoute, responseAction, retryDelayMs } from './stream-routing.js';
 
 /** Stable, redacted errors: never include credentials, response bodies or URLs. */
@@ -80,10 +81,12 @@ export class BoilStreamSnapshotConsumer {
       if (typeof options?.[name] !== 'function') fail('missing_callback');
     }
     this.#options = {
+      format: 'binary', maxArrowBytes: 16 * 1024 * 1024,
       maxRetries: 8, retryMinMs: 500, retryMaxMs: 30000,
       ioTimeoutMs: 30000, maxEventChars: 24 * 1024 * 1024, ...options,
     };
     const o = this.#options;
+    if (!['binary', 'sse'].includes(o.format) || !positive(o.maxArrowBytes, 16 * 1024 * 1024) || o.maxArrowBytes < 16) fail('invalid_limits');
     if (o.serverTiming !== undefined && typeof o.serverTiming !== 'boolean') fail('invalid_limits');
     if (!Number.isSafeInteger(o.maxRetries) || o.maxRetries < 0 || o.maxRetries > 100 ||
         !positive(o.retryMinMs, 60000) || !positive(o.retryMaxMs, 60000) || o.retryMinMs > o.retryMaxMs ||
@@ -228,15 +231,16 @@ export class BoilStreamSnapshotConsumer {
       if (this.#routing && !this.#reauthenticateStream) {
         this.#url = await this.#discover(token, controller);
       }
-      const headers = { Accept: 'text/event-stream', Authorization: `Bearer ${token}` };
+      const binary = o.format === 'binary';
+      const headers = { Accept: binary ? BINARY_CONTENT_TYPE : 'text/event-stream', Authorization: `Bearer ${token}` };
       if (this.#cursor !== undefined) headers['Last-Event-ID'] = this.#cursor;
       if (o.serverTiming) headers['X-BoilStream-Timing'] = '1';
       response = await io(() => this.#fetch(this.#url, {
         method: 'GET', headers, signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
       }), controller, o.ioTimeoutMs, discardResponse);
       this.#checkResponse(response, true);
-      if (response.headers.get('x-boilstream-sse-version') !== '2' ||
-          response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream' || !response.body) fail('protocol_mismatch');
+      if (response.headers.get(binary ? BINARY_VERSION_HEADER : 'x-boilstream-sse-version') !== (binary ? '1' : '2') ||
+          response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== (binary ? BINARY_CONTENT_TYPE : 'text/event-stream') || !response.body) fail('protocol_mismatch');
       reader = response.body.getReader();
       let stage = 'schema', timing;
       const initial = this.#cursor === undefined;
@@ -246,7 +250,7 @@ export class BoilStreamSnapshotConsumer {
       }
       const queue = [];
       let queuedChars = 0;
-      const parser = createParser({
+      const parser = binary ? null : createParser({
         maxBufferSize: o.maxEventChars,
         onError: () => fail('invalid_frame'),
         onRetry: ms => { retryDelay = Math.min(o.retryMaxMs, Math.max(o.retryMinMs, ms)); },
@@ -256,17 +260,26 @@ export class BoilStreamSnapshotConsumer {
           queue.push(event);
         },
       });
-      const decoder = new TextDecoder('utf-8', { fatal: true });
+      const decoder = binary ? new BinaryFrameDecoder(o.maxArrowBytes) : new TextDecoder('utf-8', { fatal: true });
+      function* events(value) {
+        try {
+          if (binary) { yield* decoder.feed(value); return; }
+          for (let offset = 0; offset < value.length; offset += 16384) {
+            parser.feed(decoder.decode(value.subarray(offset, offset + 16384), { stream: true }));
+            yield* queue;
+            queue.length = 0;
+            queuedChars = 0;
+          }
+        } catch (error) { throw error instanceof StreamError ? error : new StreamError('invalid_frame'); }
+      }
       for (;;) {
         if (this.#controller.signal.aborted) return;
         const { done, value } = await io(() => reader.read(), controller, o.ioTimeoutMs);
         if (done) throw new Retry(false, retryDelay); // Incomplete frames never commit.
         if (value.byteLength > 32 * 1024 * 1024) fail('event_limit');
-        // Feed bounded slices, then await all app work before reading/feeding more.
-        for (let offset = 0; offset < value.length; offset += 16384) {
-          try { parser.feed(decoder.decode(value.subarray(offset, offset + 16384), { stream: true })); }
-          catch (error) { throw error instanceof StreamError ? error : new StreamError('invalid_frame'); }
-          for (const event of queue) {
+        // A generator yields one frame at a time; application callbacks finish
+        // before parsing the next frame or asking the network for more bytes.
+        for (const event of events(value)) {
             if (this.#controller.signal.aborted) return;
             const { event: kind, id, data } = event;
             if (kind === 'refresh-required') fail('refresh_required');
@@ -308,7 +321,7 @@ export class BoilStreamSnapshotConsumer {
               if (stage !== 'snapshot' || id !== undefined) fail('invalid_snapshot');
             } else if (stage !== 'live' || !cursorValid(id) || id === this.#cursor) fail('invalid_batch');
             let table;
-            try { table = decodeArrowIPC(data, o.arrowOptions); } catch { fail('invalid_arrow'); }
+            try { table = (binary ? decodeBinaryArrowIPC : decodeArrowIPC)(data, o.arrowOptions); } catch { fail('invalid_arrow'); }
             if (kind === 'schema') {
               if (table.numRows !== 0) fail('invalid_schema');
               this.#schema = table.schema;
@@ -325,9 +338,6 @@ export class BoilStreamSnapshotConsumer {
                 this.#progress++;
               }
             }
-          }
-          queue.length = 0;
-          queuedChars = 0;
         }
       }
     } finally {

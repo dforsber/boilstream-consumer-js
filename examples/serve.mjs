@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 const files = new Map([
   ['/', ['browser-test.html', 'text/html']],
   ['/examples/browser-demo.js', ['browser-demo.js', 'text/javascript']],
-  ...['index', 'consumer', 'decoder', 'snapshot-consumer', 'stream-routing', 'subscriptions'].map(name =>
+  ...['index', 'consumer', 'decoder', 'snapshot-consumer', 'binary-frame', 'stream-routing', 'subscriptions'].map(name =>
     [`/src/${name}.js`, [`../src/${name}.js`, 'text/javascript']]),
   ['/vendor/flechette.mjs', ['../node_modules/@uwdata/flechette/dist/flechette.mjs', 'text/javascript']],
   ...['index', 'parse', 'errors'].map(name =>
@@ -22,5 +22,5 @@ export function serveExample(req, res) {
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   createServer(serveExample).listen(8787, '127.0.0.1', () =>
-    console.log('SSE v2 preview example: http://127.0.0.1:8787 (configure server CORS for this origin)'));
+    console.log('Arrow streaming preview example: http://127.0.0.1:8787 (configure server CORS for this origin)'));
 }

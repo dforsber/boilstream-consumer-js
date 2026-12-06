@@ -21,6 +21,8 @@ new BoilStreamConsumer("https://example.invalid", {
 import { BoilStreamSnapshotConsumer, StreamError, type SnapshotConsumerOptions } from "boilstream-consumer";
 const snapshotOptions: SnapshotConsumerOptions = {
   serverTiming: true,
+  format: "binary",
+  maxArrowBytes: 1024 * 1024,
   getToken: async ({ signal, unauthorized }) => { void [signal.aborted, unauthorized]; return "a".repeat(64); },
   onSnapshotStart: async ({ signal }) => { void signal; },
   onSnapshot: async (table, { signal }) => { const rows: number = table.numRows; void [rows, signal]; },
@@ -70,3 +72,7 @@ const subscriptions = new BoilStreamSubscriptions({
 const desired = {principal:'alice',generation:1,topics:['one','two']} as const;
 reconcileSubscriptions(null,desired); subscriptions.set(desired); subscriptions.restart('one');
 void subscriptions.close();
+
+import { decodeBinaryArrowIPC } from "boilstream-consumer";
+const binaryTable: import("@uwdata/flechette").Table = decodeBinaryArrowIPC(new Uint8Array());
+void binaryTable;
