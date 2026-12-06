@@ -605,8 +605,31 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assert.ok(elapsed('stream_start') >= elapsed('queued'));
     assert.ok(elapsed('response_headers') >= elapsed('stream_start'));
     assert.ok(elapsed('response_end') >= elapsed('response_headers'));
+    assert.equal(events.find(event => event.phase === 'response_headers').status, 200);
     assert.ok(!JSON.stringify(events).includes(token));
     assert.ok(!JSON.stringify(events).includes(f.origin));
+    assertTransportDisposed(pool);
+  });
+
+  test('request timing correlates an ingestion refusal without retrying its POST', { timeout: 5000 }, async t => {
+    const events = [], timing = channel('boilstream.http2.request');
+    const capture = value => events.push(value);
+    timing.subscribe(capture); t.after(() => timing.unsubscribe(capture));
+    const f = await fixture(t, { handle(stream) {
+      stream.respond({ ':status': 503, 'x-boilstream-diagnostic-id': '42' });
+      stream.resume(); stream.on('end', () => stream.end('{}'));
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert });
+    t.after(() => pool.close());
+    const response = await pool.fetch(`${f.origin}/ingest/${token}`, { method: 'POST', body: 'test' });
+    assert.equal(response.status, 503);
+    await response.text(); await pool.close();
+    const headers = events.filter(event => event.phase === 'response_headers');
+    assert.equal(headers.length, 1);
+    assert.equal(headers[0].status, 503);
+    assert.equal(headers[0].serverOperation, '42');
+    assert.equal(f.requests.length, 1);
+    assert.ok(!JSON.stringify(events).includes(token));
     assertTransportDisposed(pool);
   });
 }

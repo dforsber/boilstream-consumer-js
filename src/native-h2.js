@@ -190,7 +190,7 @@ export function createHttp2Fetch(options = {}) {
     });
     stream.on('response', headers => {
       if (failed) return;
-      if (task.timing) mark(task, 'response_headers', { serverOperation: headers['x-boilstream-diagnostic-id'] ?? null });
+      if (task.timing) mark(task, 'response_headers', { status: headers[':status'], serverOperation: headers['x-boilstream-diagnostic-id'] ?? null });
       clearTimeout(task.timer);
       const status = headers[':status'];
       if (status < 200 || status > 599 || (status >= 300 && status < 400) ||
