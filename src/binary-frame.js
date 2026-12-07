@@ -5,18 +5,18 @@ export const BINARY_VERSION_HEADER = 'x-boilstream-stream-version';
 const MAX_ARROW = 16 * 1024 * 1024;
 const MAX_CURSOR = 8192;
 const MAX_TIMING = 24 * 1024;
-const names = ['', 'schema', 'snapshot', 'snapshot-complete', 'batch', 'heartbeat', 'refresh-required', 'timing'];
+const names = ['', 'schema', 'snapshot', 'snapshot-complete', 'batch', 'heartbeat', 'refresh-required', 'timing', 'live-ready'];
 const padded = size => (size + 7) & ~7;
 const text = new TextDecoder('utf-8', { fatal: true });
 const fail = () => { throw new Error('Invalid binary stream frame'); };
-const cursorValid = value => /^r1\.[A-Za-z0-9_-]+$/.test(value);
+const cursorValid = value => /^r1\.[A-Za-z0-9_-]+$/.test(value) || /^l1\.[0-9a-f]{32}\.[0-9a-f]{16}\.[0-9a-f]{16}\.[0-3]\.[0-9a-f]{16}$/.test(value);
 
 function parseHeader(bytes, maxPayload) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (view.getUint32(0) !== 0x42534631 || bytes[5] !== 0 || view.getUint32(12) !== 0) fail();
   const kind = bytes[4], cursor = view.getUint16(6), payload = view.getUint32(8);
   if (!names[kind] || cursor > MAX_CURSOR) fail();
-  if (kind === 3 || kind === 4 ? cursor <= 3 : kind === 1 ? cursor !== 0 && cursor <= 3 : cursor !== 0) fail();
+  if (kind === 3 || kind === 4 || kind === 8 ? cursor <= 3 : kind === 1 ? cursor !== 0 && cursor <= 3 : cursor !== 0) fail();
   if ([1, 2, 4].includes(kind) ? payload < 16 || payload > maxPayload
       : kind === 7 ? payload < 1 || payload > MAX_TIMING : payload !== 0) fail();
   return { kind, cursor, payload };
@@ -74,7 +74,7 @@ export class BinaryFrameDecoder {
         if (part.some(byte => byte !== 0)) fail();
         const { kind } = this.#header;
         const data = kind === 7 ? text.decode(this.#payload)
-          : kind === 3 ? '{}' : kind === 5 || kind === 6 ? '' : this.#payload;
+          : kind === 3 || kind === 8 ? '{}' : kind === 5 || kind === 6 ? '' : this.#payload;
         const event = { event: names[kind], id: this.#cursor, data };
         this.#part = new Part(16);
         this.#stage = 0;

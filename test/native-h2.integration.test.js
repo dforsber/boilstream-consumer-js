@@ -83,6 +83,65 @@ const waitFor = async predicate => {
 const settings = (session, value) => new Promise((resolve, reject) => session.settings(value, error => error ? reject(error) : resolve()));
 const text = value => new TextDecoder().decode(value);
 if (!process.env.SSE_TEST_UNTRUSTED) {
+  test('immediate live binary subscriptions reserve ingestion capacity on one verified H2 session', { timeout: 5000 }, async t => {
+    const { BoilStreamLiveConsumer } = await import('boilstream-consumer');
+    const { tableFromArrays, tableFromIPC, tableToIPC } = await import('apache-arrow');
+    const identity = `l1.${'07'.repeat(16)}.${'1'.padStart(16, '0')}.${'13'.padStart(16, '0')}.`;
+    const ready = `${identity}3.${'0'.repeat(16)}`, batch = `${identity}0.${'1'.padStart(16, '0')}`;
+    const subscribers = new Map();
+    const f = await fixture(t, { settings: { maxConcurrentStreams: 3 }, handle(stream, headers) {
+      const principal = headers.authorization;
+      if (headers[':path'] === '/stream/v3') {
+        subscribers.set(principal, stream);
+        stream.respond({ ':status': 200, ...binaryHeaders, 'x-boilstream-stream-version': '3' });
+        stream.write(binaryEvent('live-ready', null, ready));
+      } else {
+        const chunks = [];
+        stream.on('data', chunk => chunks.push(chunk));
+        stream.on('end', () => {
+          const bytes = Buffer.concat(chunks), table = tableFromIPC(bytes);
+          const subscriber = subscribers.get(principal);
+          subscriber.write(binaryEvent('schema', tableToIPC(table.slice(0, 0), 'stream')));
+          subscriber.write(binaryEvent('batch', bytes, batch));
+          stream.respond({ ':status': 200 }); stream.end('{}');
+        });
+      }
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, maxStreams: 3 });
+    t.after(() => pool.close());
+    const principals = ['a'.repeat(64), 'b'.repeat(64)];
+    const starts = principals.map(() => Promise.withResolvers());
+    const deliveries = principals.map(() => Promise.withResolvers());
+    const clients = principals.map((principal, index) => new BoilStreamLiveConsumer(`${f.origin}/stream/v3`, {
+      getToken: () => principal, fetch: pool.fetch, maxRetries: 0,
+      onLiveStart(info) { assert.equal(info.historyIncluded, false); starts[index].resolve(); },
+      onBatch(table, cursor) { assert.equal(cursor, batch); deliveries[index].resolve([...table.getChild('value')]); },
+      onRefreshRequired() { assert.fail('unexpected refresh'); },
+    }));
+    t.after(() => clients.forEach(client => client.close()));
+    const runs = clients.map(client => client.run());
+    await Promise.all(starts.map(start => start.promise));
+    const abort = new AbortController();
+    const queued = assert.rejects(pool.fetch(`${f.origin}/stream/v3`, {
+      headers: { authorization: `Bearer ${'c'.repeat(64)}`, accept: binaryHeaders['content-type'] }, signal: abort.signal,
+    }), { name: 'AbortError' });
+    assert.equal(pool.stats().pending, 1, 'third live subscription must leave the last stream for ingestion');
+    for (const [index, principal] of principals.entries()) {
+      const written = await pool.fetch(`${f.origin}/ingest`, { method: 'POST',
+        headers: { authorization: `Bearer ${principal}` },
+        body: tableToIPC(tableFromArrays({ value: BigInt64Array.of(BigInt(index + 41)) }), 'stream'),
+      });
+      assert.equal(await written.text(), '{}');
+    }
+    assert.deepEqual(await Promise.all(deliveries.map(delivery => delivery.promise)), [[41n], [42n]]);
+    assert.equal(f.connections, 1);
+    assert.equal(f.requests.filter(headers => headers[':path'] === '/stream/v3').length, 2);
+    assert.equal(pool.stats().pending, 1);
+    abort.abort(); await queued;
+    clients.forEach(client => client.close()); await Promise.all(runs);
+    await pool.close(); assertTransportDisposed(pool);
+  });
+
   test('SETTINGS zero and one reserve finite capacity; cancelling a queued subscription sends no request', { timeout: 5000 }, async t => {
     const f = await fixture(t, { settings: { maxConcurrentStreams: 0 } });
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, requestTimeoutMs: 2000 }); t.after(() => pool.close());

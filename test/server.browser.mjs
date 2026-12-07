@@ -24,7 +24,7 @@ async function command(command, value) {
   assert.ok(!reply.done && JSON.parse(reply.value).ok, 'native fixture command failed');
 }
 const ca = readFileSync(config.ca);
-const direct = config.suite === 'direct';
+const direct = ['direct', 'live'].includes(config.suite);
 const cleanup = [];
 const resources = { after: remove => cleanup.push(remove) };
 const version = browser => (browser.browser?.() ?? browser).version();
@@ -117,11 +117,11 @@ try {
   upstream.on('error', () => {}); // Individual streams surface failures to the SDK.
   const origin = await listen(app, config.appPort);
   const proxyEndpoint = (await listen(proxy)) + '/stream/v2';
-  const endpoint = direct ? config.endpoint : proxyEndpoint;
+  const endpoint = config.suite === 'live' ? config.endpoint.replace('/stream/v2', '/stream/v3') : direct ? config.endpoint : proxyEndpoint;
   const expected = [null, '11', '11', '9007199254740993'];
   let checks = 0;
   assert.ok(['chromium', 'firefox', 'webkit'].includes(config.browser));
-  assert.ok(['snapshot', 'recovery', 'direct'].includes(config.suite ?? 'snapshot'));
+  assert.ok(['snapshot', 'recovery', 'direct', 'live'].includes(config.suite ?? 'snapshot'));
   for (const [name, engine] of Object.entries({ chromium, firefox, webkit }).filter(([name]) => name === config.browser)) {
     if (direct) {
       const dir = mkdtempSync(join(tmpdir(), 'boilstream-native-browser-'));
@@ -142,6 +142,17 @@ try {
     const value = 23;
     await page.exposeFunction('appendNative', () => command('append', value));
     await page.goto(origin);
+    if (config.suite === 'live') {
+      const { immediateLive } = await import('./server.live.mjs');
+      checks = await immediateLive(page, endpoint, config.bad, config.good, expected);
+      await Promise.all(observations);
+      assert.deepEqual(errors, []);
+      assert.deepEqual(requests.map(request => request.credential), ['bad', 'good', 'good', 'good']);
+      assert.ok(requests.every(request => request.origin === origin));
+      process.stderr.write(`${name} ${version(browser)}: immediate binary live, new tail, restart refusal, separate history PASS\n`);
+      await browser.close(); browser = undefined;
+      continue;
+    }
     if (config.suite === 'recovery') {
       const { recovery } = await import('./server.recovery.mjs');
       checks = await recovery(page, endpoint, config.good, requests, setFault);

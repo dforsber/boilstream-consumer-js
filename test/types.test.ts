@@ -76,3 +76,12 @@ void subscriptions.close();
 import { decodeBinaryArrowIPC } from "boilstream-consumer";
 const binaryTable: import("@uwdata/flechette").Table = decodeBinaryArrowIPC(new Uint8Array());
 void binaryTable;
+
+import { BoilStreamLiveConsumer } from 'boilstream-consumer';
+const live = new BoilStreamLiveConsumer('https://owner.example/stream/v3', {
+  getToken: () => 'a'.repeat(64),
+  onLiveStart({ historyIncluded, previousCursor }) { const absent: false = historyIncluded; void [absent, previousCursor]; },
+  onBatch(_table, _cursor, { serverTiming }) { const phases = serverTiming?.[0].pipeline_us; void phases; },
+  onRefreshRequired() {},
+});
+live.close();

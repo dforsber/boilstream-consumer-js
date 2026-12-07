@@ -457,3 +457,29 @@ for the same topic waits for the old callback to finish; retiring consumers stil
 count against `maxSubscriptions` (default 10). `close()` aborts network work
 immediately and waits for callbacks to settle. Terminal errors reach `onError`
 once and require explicit restart. Server authorization remains per request.
+
+
+### Immediate live delivery (`/stream/v3`)
+
+`BoilStreamLiveConsumer` reuses the bounded Fetch transport (and optional native
+H2 adapter) but starts receiving before HOT/catalog publication. It requires
+`getToken`, `onLiveStart`, `onBatch`, and `onRefreshRequired`; binary Arrow is the
+default. Use `mode: 'live'` in `BoilStreamSubscriptions` options to select it through
+the existing membership owner.
+
+Every connection calls `onLiveStart({ cursor, previousCursor, historyIncluded: false,
+signal })` before data. This establishes a **new tail**, not gap recovery. Request
+any desired SQL/history separately; storage visibility can lag live delivery.
+The last applied `l1` cursor guards the router incarnation, topic and original table.
+A changed incarnation requires refresh; an old sequence cannot suppress a different
+post-crash message. No-WAL live delivery is not a durability acknowledgement.
+
+`onBatch` advances the applied cursor only after its callback succeeds. Interrupted
+or failed callbacks do not commit it. The existing snapshot consumer stays on
+`/stream/v2` with its original `r1` replay semantics. Do not mix the two cursor types
+or assume that reconnecting a live consumer replays the disconnected interval.
+
+Live timing version 2 reports four microsecond phases: ingress to router, payload
+preparation, preparation to fanout, and fanout to HTTP event enqueue. These phases
+exclude future persistence/catalog work. The callback exposes their sum interval
+as `ingress_to_live_enqueue_us`; client/network scheduling remains outside that clock.

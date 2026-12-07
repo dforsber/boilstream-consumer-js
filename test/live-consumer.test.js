@@ -1,0 +1,77 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { tableFromArrays, tableToIPC } from 'apache-arrow';
+import { BoilStreamLiveConsumer, BoilStreamSnapshotConsumer } from '../src/index.js';
+import { binaryEvent, binaryHeaders } from './binary-wire.js';
+
+const identity = `l1.${'07'.repeat(16)}.${'1'.padStart(16,'0')}.${'13'.padStart(16,'0')}.`;
+const ready = `${identity}3.${'0'.repeat(16)}`, batchId = `${identity}0.${'7'.padStart(16,'0')}`;
+const table = tableFromArrays({ value: BigInt64Array.from([7n, 7n, 42n]) });
+const data = tableToIPC(table, 'stream'), schema = tableToIPC(table.slice(0,0), 'stream');
+const bytes = (...events) => Buffer.concat(events.map(([kind, data, cursor]) => binaryEvent(kind,data,cursor)));
+function response(data, size = 1, version = '3') {
+  let offset = 0;
+  return new Response(new ReadableStream({pull(controller) {
+    if (offset === data.length) { controller.close(); return; }
+    const end = Math.min(offset + size, data.length); controller.enqueue(data.subarray(offset,end)); offset=end;
+  }}), { headers: {...binaryHeaders, 'x-boilstream-stream-version':version} });
+}
+const options = overrides => ({getToken:()=> 'a'.repeat(64), maxRetries:0,
+  onLiveStart(){}, onBatch(){}, onRefreshRequired(){}, ...overrides});
+
+test('immediate live starts without a snapshot and commits only after application success', async () => {
+  const wire = bytes(['live-ready',null,ready],['schema',schema],['batch',data,batchId]);
+  for (const size of [1,7,1024,wire.length]) {
+    let client, starts=0;
+    client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+      fetch: async (url)=> {assert.equal(url,'https://owner.invalid/stream/v3');return response(wire,size);},
+      onLiveStart: info => {starts++; assert.equal(info.historyIncluded,false); assert.equal(info.previousCursor,undefined);},
+      onBatch: async (table,cursor)=> {
+        assert.equal(client.cursor,undefined); assert.equal(cursor,batchId);
+        assert.deepEqual([...table.getChild('value')],[7n,7n,42n]);
+        await Promise.resolve();client.close();
+      }, onRefreshRequired:()=>assert.fail('unexpected refresh'),
+    }));
+    await client.run(); assert.equal(starts,1); assert.equal(client.cursor,batchId);
+  }
+});
+
+test('reconnection explicitly reports missing history and preserves previous applied cursor', async () => {
+  let client;
+  client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3',options({cursor:batchId,
+    fetch:async(_url,init)=>{ assert.equal(init.headers['Last-Event-ID'],batchId); return response(bytes(['live-ready',null,ready])); },
+    onLiveStart: info=>{ assert.equal(info.previousCursor,batchId);assert.equal(info.historyIncluded,false);client.close(); },
+  }));
+  await client.run();assert.equal(client.cursor,batchId);
+});
+
+test('restart identity and wrong protocol require refresh before delivering rows', async () => {
+  for (const [wire,version] of [
+    [bytes(['live-ready',null,ready.replace('07','08')]),'3'],
+    [bytes(['live-ready',null,ready]),'1'],
+    [bytes(['schema',schema],['batch',data,batchId]),'3'],
+  ]) {
+    let refreshed=0;
+    const client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3',options({cursor:batchId,
+      fetch:async()=>response(wire,7,version), onBatch:()=>assert.fail('invalid generation delivered'),
+      onRefreshRequired:()=>{refreshed++;},
+    }));
+    await assert.rejects(client.run()); assert.equal(refreshed,1);assert.equal(client.cursor,undefined);
+  }
+});
+
+test('live timing has its own partition and never needs catalog publication clocks', async () => {
+  const sample={row_start:0,rows:3,ingress_to_live_enqueue_us:100,pipeline_us:[10,20,30,40]};
+  const timing=JSON.stringify({version:2,cursor:batchId,samples:[sample]});
+  const wire=bytes(['live-ready',null,ready],['schema',schema],['timing',timing],['batch',data,batchId]);
+  let client;
+  client=new BoilStreamLiveConsumer('https://owner.invalid/stream/v3',options({serverTiming:true,
+    fetch:async()=>response(wire,17),onBatch:(_table,_cursor,context)=>{assert.deepEqual(context.serverTiming,[sample]);client.close();},
+  }));
+  await client.run();assert.equal(client.cursor,batchId);
+});
+
+test('snapshot consumers cannot silently select immediate live', () => {
+  assert.throws(()=>new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v3',options({})),{code:'invalid_endpoint'});
+  assert.throws(()=>new BoilStreamLiveConsumer('https://owner.invalid/stream/v2',options({})),{code:'invalid_endpoint'});
+});

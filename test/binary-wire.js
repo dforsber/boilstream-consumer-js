@@ -5,7 +5,7 @@ export const binaryHeaders = {
   'x-boilstream-stream-version': '1',
 };
 export function binaryEvent(kind, data, cursor = '') {
-  const kinds = ['schema','snapshot','snapshot-complete','batch','heartbeat','refresh-required','timing'];
+  const kinds = ['schema','snapshot','snapshot-complete','batch','heartbeat','refresh-required','timing','live-ready'];
   const number = kinds.indexOf(kind) + 1;
   if (!number) throw new Error('Unknown fixture frame');
   const payload = ['schema','snapshot','batch'].includes(kind)

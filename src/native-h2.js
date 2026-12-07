@@ -312,7 +312,7 @@ export function createHttp2Fetch(options = {}) {
     clearTimeout(entry.idle);
     return new Promise((resolve, reject) => {
       const task = { headers: outgoing, body, bytes, signal, resolve, reject,
-        longLived: method === 'GET' && (url.pathname === '/stream/v2' || headers.get('accept') === 'text/event-stream') };
+        longLived: method === 'GET' && (['/stream/v2', '/stream/v3'].includes(url.pathname) || headers.get('accept') === 'text/event-stream') };
       if (requestTiming.hasSubscribers && method === 'POST') {
         task.timing = { id: ++nextTimingId, started: performance.now() };
         mark(task, 'queued', { connected: Boolean(entry.current?.connected),

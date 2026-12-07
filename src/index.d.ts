@@ -40,6 +40,7 @@ export interface ServerTimingSample {
 
 /** Experimental snapshot client; requires explicit binary v1 or SSE v2 negotiation. */
 export interface SnapshotConsumerOptions {
+  mode?: 'snapshot';
   /** Binary Arrow is the default. Select SSE explicitly for legacy servers. */
   format?: 'binary' | 'sse';
   /** Maximum binary Arrow payload; defaults to 16 MiB. Checked before buffering. */
@@ -70,12 +71,41 @@ export interface SnapshotConsumerOptions {
   ioTimeoutMs?: number;
   maxEventChars?: number;
 }
+/** Exact live batch identity, scoped to one router incarnation; not replay coverage. */
+export type LiveCursor = string;
+export interface LiveServerTimingSample {
+  row_start: number;
+  rows: number;
+  ingress_to_live_enqueue_us: number;
+  /** ingress->router, preparation, preparation->fanout, fanout->HTTP event enqueue. */
+  pipeline_us: [number, number, number, number];
+}
+export interface LiveConsumerOptions extends Omit<SnapshotConsumerOptions,
+  'mode' | 'cursor' | 'onSnapshotStart' | 'onSnapshot' | 'onSnapshotComplete' | 'onSnapshotDiscard' | 'onBatch'> {
+  mode?: 'live';
+  cursor?: LiveCursor;
+  /** Called on every new tail before batches. No missed interval is replayed.
+   * Start any desired history request independently; do not assume storage visibility. */
+  onLiveStart(details: { cursor: LiveCursor; previousCursor: LiveCursor | undefined;
+    historyIncluded: false; signal: AbortSignal }): void | Promise<void>;
+  onBatch(table: Table, cursor: LiveCursor, context: { signal: AbortSignal;
+    serverTiming?: LiveServerTimingSample[] }): void | Promise<void>;
+}
+export declare class BoilStreamLiveConsumer {
+  constructor(url: string, options: LiveConsumerOptions);
+  get cursor(): LiveCursor | undefined;
+  get schema(): Schema | null;
+  run(): Promise<void>;
+  close(): void;
+}
+export type SubscriptionOptions = SnapshotConsumerOptions | (LiveConsumerOptions & { mode: 'live' });
+
 export declare class StreamError extends Error {
   readonly code: string;
   constructor(code: string);
 }
 export declare class BoilStreamSnapshotConsumer {
-  constructor(url: string, options: SnapshotConsumerOptions);
+  constructor(url: string, options: SubscriptionOptions);
   get cursor(): ReplayCursor | undefined;
   get schema(): Schema | null;
   /** Single use. retry_exhausted preserves the cursor and matching committed view for a new consumer. */
@@ -103,10 +133,10 @@ export declare class BoilStreamSubscriptions {
   constructor(options: {
     maxSubscriptions?: number;
     /** Return options closing over this login's own topic view and matching cursor. */
-    subscription(topic: string, context: SubscriptionContext): { url: string; options: SnapshotConsumerOptions };
+    subscription(topic: string, context: SubscriptionContext): { url: string; options: SubscriptionOptions };
     onError?(topic: string, error: unknown, context: SubscriptionContext): void;
     /** Lifecycle seam for deterministic tests; production defaults to SnapshotConsumer. */
-    createConsumer?(url: string, options: SnapshotConsumerOptions): { run(): Promise<void>; close(): void };
+    createConsumer?(url: string, options: SubscriptionOptions): { run(): Promise<void>; close(): void };
   });
   /** Null logs out. Invalid input leaves existing subscriptions untouched. */
   set(scope: SubscriptionScope | null): void;
