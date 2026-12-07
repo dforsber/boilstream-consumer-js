@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 export async function immediateLive(page, endpoint, bad, good, historical) {
   const result = await page.evaluate(async ({ endpoint, bad, good }) => {
-    const { BoilStreamLiveConsumer, BoilStreamSnapshotConsumer } = await import('/src/index.js');
+    const { BoilStreamLiveConsumer, BoilStreamSnapshotConsumer, createLiveHistoryCoverage } = await import('/src/index.js');
     const rows = table => [...table.getChild('v')].map(value => value === null ? null : String(value));
     let starts = [], renewals = [], liveRows = [], refreshed = 0, renewed = false, during;
     const defaults = { getToken: () => good, maxRetries: 2, retryMinMs: 5, retryMaxMs: 20,
@@ -29,16 +29,19 @@ export async function immediateLive(page, endpoint, bad, good, historical) {
       onLiveStart() { throw new Error('stale incarnation accepted'); },
     });
     try { await stale.run(); } catch (error) { staleError = error.code; }
-    let historyRows = [];
+    let historyRows = [], coveredLive;
     const history = new BoilStreamSnapshotConsumer(endpoint.replace('/stream/v3', '/stream/v2'), {
       getToken: () => good, maxRetries: 0, onSnapshotStart() {},
       onSnapshot(table) { historyRows.push(...rows(table)); },
-      onSnapshotComplete() { history.close(); }, onSnapshotDiscard() {},
+      onSnapshotComplete(historyCursor, context) {
+        coveredLive = createLiveHistoryCoverage(historyCursor, context.liveIdentity)(cursor);
+        history.close();
+      }, onSnapshotDiscard() {},
       onBatch() { throw new Error('unexpected history tail'); }, onRefreshRequired() { throw new Error('history failed'); },
     });
     await history.run();
     return { starts, renewals, liveRows, during, cursor, resumed: resumed.cursor,
-      staleError, staleCursor: stale.cursor, refreshed, historyRows };
+      staleError, staleCursor: stale.cursor, refreshed, historyRows, coveredLive };
   }, { endpoint, bad, good });
   assert.deepEqual(result.renewals, [false, true]);
   assert.deepEqual(result.liveRows, ['23']);
@@ -49,5 +52,6 @@ export async function immediateLive(page, endpoint, bad, good, historical) {
   assert.equal(result.staleError, 'refresh_required');
   assert.equal(result.staleCursor, undefined); assert.equal(result.refreshed, 1);
   assert.deepEqual(result.historyRows.sort(), [...historical, '23'].sort());
+  assert.equal(result.coveredLive, true, 'exact committed history must cover the previously delivered live batch');
   return 4;
 }

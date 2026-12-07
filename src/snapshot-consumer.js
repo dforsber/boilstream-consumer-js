@@ -1,3 +1,4 @@
+import { liveCursorValid, liveReadyValid } from './live-history.js';
 import { createParser } from 'eventsource-parser';
 import { decodeArrowIPC, decodeBinaryArrowIPC } from './decoder.js';
 import { BinaryFrameDecoder, BINARY_CONTENT_TYPE, BINARY_VERSION_HEADER } from './binary-frame.js';
@@ -20,7 +21,6 @@ class Retry extends Error {
 }
 const fail = code => { throw new StreamError(code); };
 const replayCursorValid = value => typeof value === 'string' && value.length <= 8192 && /^r1\.[A-Za-z0-9_-]+$/.test(value);
-const liveCursorValid = value => typeof value === 'string' && /^l1\.[0-9a-f]{32}\.[0-9a-f]{16}\.[0-9a-f]{16}\.[0-3]\.[0-9a-f]{16}$/.test(value);
 const positive = (value, max) => Number.isSafeInteger(value) && value > 0 && value <= max;
 const discardResponse = response => response?.body?.cancel();
 
@@ -245,6 +245,8 @@ export class BoilStreamSnapshotConsumer {
       this.#checkResponse(response, true);
       if (response.headers.get(binary ? BINARY_VERSION_HEADER : 'x-boilstream-sse-version') !== (liveMode ? '3' : binary ? '1' : '2') ||
           response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== (binary ? BINARY_CONTENT_TYPE : 'text/event-stream') || !response.body) fail('protocol_mismatch');
+      const historyIdentity = response.headers.get('x-boilstream-live-identity') ?? undefined;
+      if (historyIdentity !== undefined && !liveReadyValid(historyIdentity)) fail('invalid_cursor');
       reader = response.body.getReader();
       let stage = liveMode ? 'live-ready' : 'schema', timing, liveIdentity;
       const initial = this.#cursor === undefined;
@@ -338,7 +340,7 @@ export class BoilStreamSnapshotConsumer {
             if (timing && kind !== 'batch') fail('invalid_timing');
             if (kind === 'snapshot-complete') {
               if (liveMode || stage !== 'snapshot' || !cursorValid(id) || data !== '{}') fail('invalid_snapshot');
-              await this.#callback('onSnapshotComplete', id, { signal: this.#controller.signal });
+              await this.#callback('onSnapshotComplete', id, { signal: this.#controller.signal, liveIdentity: historyIdentity });
               this.#cursor = id;
               this.#provisional = false;
               this.#progress++;

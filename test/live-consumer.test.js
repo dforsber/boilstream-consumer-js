@@ -75,3 +75,69 @@ test('snapshot consumers cannot silently select immediate live', () => {
   assert.throws(()=>new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v3',options({})),{code:'invalid_endpoint'});
   assert.throws(()=>new BoilStreamLiveConsumer('https://owner.invalid/stream/v2',options({})),{code:'invalid_endpoint'});
 });
+
+function historyCursor(ranges, topic = 1n) {
+  const raw = Buffer.alloc(58 + 17 * ranges.length);
+  raw.fill(1, 0, 16); raw.writeBigUInt64BE(topic, 16); raw.fill(2, 24, 56);
+  raw.writeUInt16BE(ranges.length, 56);
+  ranges.forEach(([pipeline, first, last], index) => {
+    const offset = 58 + 17 * index;
+    raw[offset] = pipeline; raw.writeBigUInt64BE(first, offset + 1); raw.writeBigUInt64BE(last, offset + 9);
+  });
+  return `r1.${raw.toString('base64url')}`;
+}
+const liveId = (pipeline, sequence) => `${identity}${pipeline}.${sequence.toString(16).padStart(16, '0')}`;
+
+test('history coverage merges exact whole batches without treating gaps or equal rows as duplicates', async () => {
+  const { createLiveHistoryCoverage } = await import('../src/index.js');
+  const covered = createLiveHistoryCoverage(historyCursor([[0, 7n, 7n], [0, 9n, 9n], [2, 0xffffffffffffffffn, 0xffffffffffffffffn]]), ready);
+  assert.equal(covered(liveId(0, 7n)), true);
+  assert.equal(covered(liveId(0, 8n)), false);
+  assert.equal(covered(liveId(1, 7n)), false);
+  assert.equal(covered(liveId(2, 0xffffffffffffffffn)), true);
+  // The snapshot includes batch 7's two identical rows. Batch 8 remains live;
+  // an equal business value is not a reason to discard it or collapse rows.
+  const snapshot = [7n, 7n, 9n];
+  const pending = [[liveId(0, 7n), [7n, 7n]], [liveId(0, 8n), [7n]]];
+  assert.deepEqual([...snapshot, ...pending.filter(([cursor]) => !covered(cursor)).flatMap(([, rows]) => rows)], [7n, 7n, 9n, 7n]);
+  assert.equal(createLiveHistoryCoverage(historyCursor([]), ready)(batchId), false);
+});
+
+test('history coverage rejects restart, owner/table replacement and malformed interval claims', async () => {
+  const { createLiveHistoryCoverage } = await import('../src/index.js');
+  const valid = historyCursor([[0, 7n, 7n]]), covered = createLiveHistoryCoverage(valid, ready);
+  for (const cursor of [ready, batchId.replace('07', '08'), batchId.replace('.0000000000000013.', '.0000000000000014.'), 'r1.invalid']) {
+    assert.throws(() => covered(cursor), TypeError);
+  }
+  for (const cursor of [historyCursor([[0, 9n, 8n]]), historyCursor([[3, 0n, 1n]]),
+    historyCursor([[0, 7n, 7n], [0, 8n, 8n]]), historyCursor([[1, 7n, 7n], [0, 9n, 9n]]),
+    historyCursor([], 2n), valid + '=', 'r1.a', 'r1.' + 'A'.repeat(8192),
+    historyCursor(Array.from({ length: 257 }, (_, i) => [0, BigInt(i * 2), BigInt(i * 2)]))]) {
+    assert.throws(() => createLiveHistoryCoverage(cursor, ready), TypeError);
+  }
+  assert.throws(() => createLiveHistoryCoverage(valid, undefined), TypeError);
+  assert.throws(() => createLiveHistoryCoverage(valid, batchId), TypeError);
+});
+
+test('snapshot completion exposes optional server binding without breaking older servers', async () => {
+  const cursor = historyCursor([[0, 7n, 7n]]);
+  for (const binding of [undefined, ready]) {
+    let client, completed = false;
+    const wire = bytes(['schema', schema], ['snapshot', data], ['snapshot-complete', null, cursor]);
+    client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2', {
+      getToken: () => 'a'.repeat(64), maxRetries: 0,
+      fetch: async () => {
+        const res = response(wire, 17, '1');
+        if (binding) res.headers.set('x-boilstream-live-identity', binding);
+        return res;
+      },
+      onSnapshotStart() {}, onSnapshot() {}, onSnapshotDiscard() {}, onBatch() {},
+      onRefreshRequired() { assert.fail('unexpected refresh'); },
+      onSnapshotComplete(id, context) {
+        assert.equal(id, cursor); assert.equal(context.liveIdentity, binding);
+        completed = true; client.close();
+      },
+    });
+    await client.run(); assert.equal(completed, true);
+  }
+});

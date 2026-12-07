@@ -483,3 +483,17 @@ Live timing version 2 reports four microsecond phases: ingress to router, payloa
 preparation, preparation to fanout, and fanout to HTTP event enqueue. These phases
 exclude future persistence/catalog work. The callback exposes their sum interval
 as `ingress_to_live_enqueue_us`; client/network scheduling remains outside that clock.
+
+To reconcile a separate v2 snapshot with live batches, use
+`createLiveHistoryCoverage(snapshotCursor, context.liveIdentity)` inside
+`onSnapshotComplete`. It returns `covers(liveBatchCursor)`: replace covered whole
+batches with the completed snapshot and retain uncovered live batches. The helper
+checks the response's runtime/topic/table binding and exact batch intervals,
+including holes; equal row values are never treated as duplicates. It parses at
+most 256 ranges once and stores no rows. Keep any application staging bounded.
+
+An absent binding (older servers), incomplete snapshot or different live
+incarnation cannot establish overlap coverage. Start a fresh view on a runtime
+reset. Arbitrary SQL query results need application-defined keys or full-view
+replacement; they do not supply this coverage proof. No history request or merge
+blocks live delivery unless the application's own callback waits for it.

@@ -56,7 +56,7 @@ export interface SnapshotConsumerOptions {
   onSnapshotStart: (context: { signal: AbortSignal }) => void | Promise<void>;
   onSnapshot: (table: Table, context: { signal: AbortSignal }) => void | Promise<void>;
   /** Atomically activate the staged state and persist this cursor. */
-  onSnapshotComplete: (cursor: ReplayCursor, context: { signal: AbortSignal }) => void | Promise<void>;
+  onSnapshotComplete: (cursor: ReplayCursor, context: { signal: AbortSignal; liveIdentity?: LiveCursor }) => void | Promise<void>;
   onSnapshotDiscard: () => void | Promise<void>;
   /** Apply effects and persist cursor together; retries can redeliver unapplied data. */
   onBatch: (table: Table, cursor: ReplayCursor, context: { signal: AbortSignal; serverTiming?: ServerTimingSample[] }) => void | Promise<void>;
@@ -144,3 +144,9 @@ export declare class BoilStreamSubscriptions {
   restart(topic: string): void;
   close(): Promise<void>;
 }
+
+/** Build a predicate from a completed snapshot's cursor and server-issued
+ * context.liveIdentity. Throws on missing/malformed/cross-incarnation identities.
+ * Replace snapshot-covered whole batches, preserving uncovered live batches.
+ * Does not store messages, fetch history, or promise replay of disconnected gaps. */
+export declare function createLiveHistoryCoverage(snapshotCursor: ReplayCursor, liveIdentity: LiveCursor): (batchCursor: LiveCursor) => boolean;

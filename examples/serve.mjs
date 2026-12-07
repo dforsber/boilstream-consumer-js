@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 const files = new Map([
   ['/', ['browser-test.html', 'text/html']],
   ['/examples/browser-demo.js', ['browser-demo.js', 'text/javascript']],
-  ...['index', 'consumer', 'decoder', 'snapshot-consumer', 'binary-frame', 'stream-routing', 'subscriptions'].map(name =>
+  ...['index', 'consumer', 'decoder', 'snapshot-consumer', 'binary-frame', 'stream-routing', 'subscriptions', 'live-history'].map(name =>
     [`/src/${name}.js`, [`../src/${name}.js`, 'text/javascript']]),
   ['/vendor/flechette.mjs', ['../node_modules/@uwdata/flechette/dist/flechette.mjs', 'text/javascript']],
   ...['index', 'parse', 'errors'].map(name =>

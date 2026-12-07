@@ -29,7 +29,7 @@ const cleanup = [];
 const resources = { after: remove => cleanup.push(remove) };
 const version = browser => (browser.browser?.() ?? browser).version();
 const files = new Map([
-  ...['index', 'consumer', 'decoder', 'snapshot-consumer', 'binary-frame', 'stream-routing', 'subscriptions'].map(name => [`/src/${name}.js`, new URL(`../src/${name}.js`, import.meta.url)]),
+  ...['index', 'consumer', 'decoder', 'snapshot-consumer', 'binary-frame', 'stream-routing', 'subscriptions', 'live-history'].map(name => [`/src/${name}.js`, new URL(`../src/${name}.js`, import.meta.url)]),
   ...['index', 'parse', 'errors'].map(name => [`/parser/${name}.js`, new URL(`../node_modules/eventsource-parser/dist/${name}.js`, import.meta.url)]),
   ['/flechette.mjs', new URL('../node_modules/@uwdata/flechette/dist/flechette.mjs', import.meta.url)],
 ]);
