@@ -250,6 +250,12 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     for (const [index, body] of [bytes, producer].entries()) {
       const response = await pool.fetch(`${f.origin}/ingest/${token}`, { method: 'POST', body });
       assert.equal(response.status, 503);
+      if (body === producer) {
+        // Wait for the client to observe the reset and release the upload
+        // before consuming any response bytes. This is a real late reader.
+        await waitFor(() => cancelled === 1 && !producer.locked);
+        assert.equal(pool.stats().active, 1, 'unread response still owns its admission');
+      }
       assert.deepEqual(await response.json(), refusal);
       assert.equal(f.requests.length, index + 1, 'an early refusal does not authorize transport replay');
       await waitFor(() => pool.stats().active === 0);
@@ -280,6 +286,28 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       }, undefined, path);
     }
     assert.equal(f.requests.length, 4, 'incomplete replies must never replay requests');
+    await pool.close();
+    assertTransportDisposed(pool);
+  });
+
+  test('unread early refusal expires without retaining its upload or blocking a healthy sibling', { timeout: 5000 }, async t => {
+    const f = await fixture(t, { settings: { initialWindowSize: 0 }, handle(stream, headers) {
+      stream.respond({ ':status': headers[':method'] === 'POST' ? 503 : 200 });
+      stream.end('{}', () => stream.close(constants.NGHTTP2_NO_ERROR));
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, maxStreams: 2, stallTimeoutMs: 200 });
+    t.after(() => pool.close());
+    let cancelled = 0;
+    const body = new ReadableStream({ pull(controller) { controller.enqueue(new Uint8Array(128 * 1024)); }, cancel() { cancelled++; } });
+    const stalled = await pool.fetch(`${f.origin}/ingest/${token}`, { method: 'POST', body });
+    await waitFor(() => cancelled === 1 && !body.locked);
+    assert.equal(pool.stats().active, 1);
+    assert.deepEqual(await (await pool.fetch(`${f.origin}/healthy`)).json(), {});
+    await waitFor(() => pool.stats().active === 0);
+    await assert.rejects(stalled.json(), { code: 'reader_stalled' });
+    assert.equal(cancelled, 1);
+    assert.equal(f.requests.length, 2);
+    assert.equal(f.connections, 1);
     await pool.close();
     assertTransportDisposed(pool);
   });

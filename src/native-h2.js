@@ -162,7 +162,13 @@ export function createHttp2Fetch(options = {}) {
       if (holder.draining && holder.active === 0) holder.session.close();
       pump(entry); idle(entry);
     };
-    const completeBody = () => { bodyDone = true; clearTimeout(stall); retire(); };
+    const completeBody = () => {
+      bodyDone = true; clearTimeout(stall);
+      // The peer has stopped the upload: queued writes cannot finish. Once the
+      // response is consumed, release the duplex without waiting for them.
+      if (uploadStopped) stream.destroy();
+      retire();
+    };
     const resetStall = () => {
       clearTimeout(stall);
       if (!bodyDone) stall = setTimeout(() => task.cancel(failure('reader_stalled')), limits.stallTimeoutMs);
@@ -187,6 +193,8 @@ export function createHttp2Fetch(options = {}) {
       if (responded && stream.rstCode === constants.NGHTTP2_NO_ERROR) {
         uploadStopped = true;
         cancelReader(uploadReader);
+        // Let Node finish its abort callback before destroying the duplex.
+        if (bodyDone) queueMicrotask(() => stream.destroy());
       } else task.cancel(failure('stream_aborted'));
     });
     stream.on('close', () => {
@@ -241,10 +249,10 @@ export function createHttp2Fetch(options = {}) {
     });
     if (task.body !== null) {
       const drain = () => new Promise((resolve, reject) => {
-        const cleanup = () => { stream.off('drain', ready); stream.off('close', stopped); stream.off('error', stopped); };
+        const cleanup = () => { stream.off('drain', ready); stream.off('close', stopped); stream.off('error', stopped); stream.off('aborted', stopped); };
         const ready = () => { cleanup(); resolve(); };
         const stopped = () => { cleanup(); reject(failure('upload_failed')); };
-        stream.once('drain', ready); stream.once('close', stopped); stream.once('error', stopped);
+        stream.once('drain', ready); stream.once('close', stopped); stream.once('error', stopped); stream.once('aborted', stopped);
         if (stream.destroyed) stopped();
       });
       (async () => {
