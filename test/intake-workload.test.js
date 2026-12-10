@@ -67,6 +67,9 @@ test('discovery rejects untrusted routes before encoding or dispatching a body',
 
 test('unknown, denied, truncated and lost acknowledgements never replay a write', async () => {
   for (const response of [new Response('{}', { status: 429 }), new Response('{}', { status: 403 }),
+    new Response(JSON.stringify({ error: 'Producer session closed; reconnect to admit a new session' }), { status: 409 }),
+    new Response(JSON.stringify({ error: 'Ingestion session authority changed' }), { status: 500 }),
+    refusal(409, 'setup'), refusal(500, 'setup'),
     new Response('{', { status: 503 }), accepted(4), new Error('lost acknowledgement private-token')]) {
     let posts = 0;
     const outcomes = await runIntakeWorker({ ...base, now: () => 0, fetch: async (_url, init) => {
@@ -104,5 +107,29 @@ test('invalid UTF8 and oversized replies cancel unread bytes and never replay', 
     } });
     assert.equal(posts, 1); assert.equal(cancelled, 1); assert.equal(body.locked, false);
     assert.deepEqual(outcomes.map(o => o.outcome), ['uncertain']);
+  }
+});
+
+
+test('setup refusal permits fresh admission but denial or an uncertain result stops further writes', async () => {
+  for (const terminal of [new Response('{}', { status: 403 }), new Response('{}', { status: 401 }),
+    new Error('connection lost after possible publication')]) {
+    let time = 0;
+    const bodies = [];
+    const outcomes = await runIntakeWorker({ ...base, now: () => time, sleep: async ms => { time += ms; },
+      fetch: async (_url, init) => {
+        if (!init?.method) return route(origin);
+        bodies.push(init.body);
+        if (bodies.length === 1) return refusal();
+        if (bodies.length > 2) throw new Error('unexpected replay after terminal outcome');
+        if (terminal instanceof Error) throw terminal;
+        return terminal;
+      } });
+    assert.deepEqual(outcomes.map(o => o.outcome), ['refused', 'uncertain']);
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0], bodies[1], 'certified retry copied or re-encoded the retained request');
+    assert.equal(outcomes[0].refusal_resource, 'setup');
+    assert.equal(outcomes[1].accepted_rows, 0);
+    assert.equal(time, 100);
   }
 });
