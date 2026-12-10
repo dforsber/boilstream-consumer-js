@@ -24,7 +24,7 @@ const snapshotOptions: SnapshotConsumerOptions = {
   format: "binary",
   maxArrowBytes: 1024 * 1024,
   getToken: async ({ signal, unauthorized }) => { void [signal.aborted, unauthorized]; return "a".repeat(64); },
-  onSnapshotStart: async ({ signal }) => { void signal; },
+  onSnapshotStart: async ({ signal, governed }) => { const privateView: boolean | undefined = governed; void [signal, privateView]; },
   onSnapshot: async (table, { signal }) => { const rows: number = table.numRows; void [rows, signal]; },
   onSnapshotComplete: async (cursor, { signal }) => { const exact: string = cursor; void [exact, signal]; },
   onSnapshotDiscard: async () => {},

@@ -53,10 +53,10 @@ export interface SnapshotConsumerOptions {
   cursor?: ReplayCursor;
   /** Request live arrival/publication/SSE-enqueue diagnostics; older servers may omit them. */
   serverTiming?: boolean;
-  onSnapshotStart: (context: { signal: AbortSignal }) => void | Promise<void>;
+  onSnapshotStart: (context: { signal: AbortSignal; governed?: boolean }) => void | Promise<void>;
   onSnapshot: (table: Table, context: { signal: AbortSignal }) => void | Promise<void>;
   /** Atomically activate the staged state and persist this cursor. */
-  onSnapshotComplete: (cursor: ReplayCursor, context: { signal: AbortSignal; liveIdentity?: LiveCursor }) => void | Promise<void>;
+  onSnapshotComplete: (cursor: ReplayCursor, context: { signal: AbortSignal; liveIdentity?: LiveCursor; governed?: boolean }) => void | Promise<void>;
   onSnapshotDiscard: () => void | Promise<void>;
   /** Apply effects and persist cursor together; retries can redeliver unapplied data. */
   onBatch: (table: Table, cursor: ReplayCursor, context: { signal: AbortSignal; serverTiming?: ServerTimingSample[] }) => void | Promise<void>;

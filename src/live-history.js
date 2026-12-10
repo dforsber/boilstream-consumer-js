@@ -3,6 +3,7 @@
 const rawLiveCursorValid = value => typeof value === 'string' && value.length === 88 && /^l1\.[0-9a-f]{32}\.[0-9a-f]{16}\.[0-9a-f]{16}\.[0-3]\.[0-9a-f]{16}$/.test(value);
 // Syntax only: the authenticated server owns decryption, source binding and admission.
 export const privateLiveCursorValid = value => typeof value === 'string' && value.length === 54 && /^g1l\.[A-Za-z0-9_-]{50}$/.test(value);
+export const privateReplayCursorValid = value => typeof value === 'string' && value.length === 5922 && /^g1r\.[A-Za-z0-9_-]{5918}$/.test(value);
 const privateLiveReadyValid = value => typeof value === 'string' && value.length === 54 && /^g1i\.[A-Za-z0-9_-]{50}$/.test(value);
 export const liveCursorValid = value => rawLiveCursorValid(value) || privateLiveCursorValid(value);
 export const liveReadyValid = value => privateLiveReadyValid(value) || (rawLiveCursorValid(value) && value.endsWith('.3.0000000000000000'));

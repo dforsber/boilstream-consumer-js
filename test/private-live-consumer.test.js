@@ -106,19 +106,19 @@ test('private cursor kinds, lengths and local coverage claims cannot be confused
 });
 
 
-test('private history cannot be mistaken for supported raw snapshot coverage', async () => {
+test('private history refuses a raw completion cursor', async () => {
   const raw = Buffer.alloc(58); raw.writeBigUInt64BE(1n, 16);
   const cursor = `r1.${raw.toString('base64url')}`;
-  let staged = 0;
+  let completed = 0;
   const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2', {
     getToken: () => 'a'.repeat(64), maxRetries: 0,
     fetch: async () => {
       const res = response([['schema', schema], ['snapshot', data], ['snapshot-complete', null, cursor]]);
       res.headers.set('x-boilstream-stream-version', '1'); return res;
     },
-    onSnapshotStart() { staged++; }, onSnapshot() {}, onSnapshotDiscard() {},
-    onSnapshotComplete() {}, onBatch() {}, onRefreshRequired() {},
+    onSnapshotStart() {}, onSnapshot() {}, onSnapshotDiscard() {},
+    onSnapshotComplete() { completed++; }, onBatch() {}, onRefreshRequired() {},
   });
-  await assert.rejects(client.run(), { code: 'protocol_mismatch' });
-  assert.equal(staged, 0); assert.equal(client.cursor, undefined);
+  await assert.rejects(client.run(), { code: 'invalid_snapshot' });
+  assert.equal(completed, 0); assert.equal(client.cursor, undefined);
 });

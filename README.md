@@ -492,6 +492,13 @@ ciphertext equality across connections cannot prove identity or coverage. These
 streams never accept physical server timing. Failed application callbacks still
 invalidate the cursor, and reconnects still require a separate history read.
 
+Governed v2 snapshots use opaque `g1r.` checkpoints. Both snapshot lifecycle
+callbacks receive `context.governed === true`; stage a fresh view and replace it
+atomically only after snapshot completion. Resume sends the exact applied
+checkpoint. A time-dependent policy may require a fresh snapshot; the existing
+`refresh_required` path clears the obsolete cursor before another view starts.
+The SDK rejects mixed raw/private cursors and physical timing in this mode.
+
 Private history coverage is not yet supported by the local coverage helper below;
 it refuses opaque markers instead of inferring coverage from them. Governed history
 requires the server's bounded coverage API and atomic application reconciliation.

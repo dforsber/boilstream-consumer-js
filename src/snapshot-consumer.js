@@ -1,4 +1,4 @@
-import { liveCursorValid, liveReadyValid, privateLiveCursorValid } from './live-history.js';
+import { liveCursorValid, liveReadyValid, privateLiveCursorValid, privateReplayCursorValid } from './live-history.js';
 import { createParser } from 'eventsource-parser';
 import { decodeArrowIPC, decodeBinaryArrowIPC } from './decoder.js';
 import { BinaryFrameDecoder, BINARY_CONTENT_TYPE, BINARY_VERSION_HEADER } from './binary-frame.js';
@@ -20,7 +20,8 @@ class Retry extends Error {
   }
 }
 const fail = code => { throw new StreamError(code); };
-const replayCursorValid = value => typeof value === 'string' && value.length <= 8192 && /^r1\.[A-Za-z0-9_-]+$/.test(value);
+const rawReplayCursorValid = value => typeof value === 'string' && value.length <= 8192 && /^r1\.[A-Za-z0-9_-]+$/.test(value);
+const replayCursorValid = value => rawReplayCursorValid(value) || privateReplayCursorValid(value);
 const positive = (value, max) => Number.isSafeInteger(value) && value > 0 && value <= max;
 const discardResponse = response => response?.body?.cancel();
 
@@ -226,7 +227,6 @@ export class BoilStreamSnapshotConsumer {
     const signal = controller.signal;
     const o = this.#options;
     const liveMode = o.mode === 'live';
-    const cursorValid = liveMode ? liveCursorValid : replayCursorValid;
     let retryDelay = 0;
     try {
       const token = await io(() => o.getToken({ signal, unauthorized }), controller, o.ioTimeoutMs);
@@ -247,13 +247,15 @@ export class BoilStreamSnapshotConsumer {
           response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== (binary ? BINARY_CONTENT_TYPE : 'text/event-stream') || !response.body) fail('protocol_mismatch');
       const historyIdentity = response.headers.get('x-boilstream-live-identity') ?? undefined;
       if (historyIdentity !== undefined && !liveReadyValid(historyIdentity)) fail('invalid_cursor');
-      if (!liveMode && historyIdentity?.startsWith('g1i.')) fail('protocol_mismatch');
+      const privateHistory = !liveMode && historyIdentity?.startsWith('g1i.') === true;
+      const cursorValid = liveMode ? liveCursorValid : privateHistory ? privateReplayCursorValid : rawReplayCursorValid;
+      if (!liveMode && this.#cursor !== undefined && !cursorValid(this.#cursor)) fail('invalid_cursor');
       reader = response.body.getReader();
       let stage = liveMode ? 'live-ready' : 'schema', timing, liveIdentity, privateLive = false;
       const initial = this.#cursor === undefined;
       if (initial && !liveMode) {
         this.#provisional = true;
-        await this.#callback('onSnapshotStart', { signal: this.#controller.signal });
+        await this.#callback('onSnapshotStart', { signal: this.#controller.signal, governed: privateHistory });
       }
       const queue = [];
       let queuedChars = 0;
@@ -310,7 +312,7 @@ export class BoilStreamSnapshotConsumer {
               continue;
             }
             if (kind === 'timing') {
-              if (privateLive || !o.serverTiming || stage !== 'live' || timing || id !== undefined || data.length > 24 * 1024) fail('invalid_timing');
+              if (privateLive || privateHistory || !o.serverTiming || stage !== 'live' || timing || id !== undefined || data.length > 24 * 1024) fail('invalid_timing');
               try { timing = JSON.parse(data); } catch { fail('invalid_timing'); }
               if (timing?.version !== (liveMode ? 2 : 1) || !cursorValid(timing.cursor) || !Array.isArray(timing.samples) ||
                   timing.samples.length === 0 || timing.samples.length > 64) fail('invalid_timing');
@@ -347,7 +349,7 @@ export class BoilStreamSnapshotConsumer {
             if (timing && kind !== 'batch') fail('invalid_timing');
             if (kind === 'snapshot-complete') {
               if (liveMode || stage !== 'snapshot' || !cursorValid(id) || data !== '{}') fail('invalid_snapshot');
-              await this.#callback('onSnapshotComplete', id, { signal: this.#controller.signal, liveIdentity: historyIdentity });
+              await this.#callback('onSnapshotComplete', id, { signal: this.#controller.signal, liveIdentity: historyIdentity, governed: privateHistory });
               this.#cursor = id;
               this.#provisional = false;
               this.#progress++;
