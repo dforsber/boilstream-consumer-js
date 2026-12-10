@@ -229,10 +229,13 @@ export function createHttp2Fetch(options = {}) {
         // iterator reject a complete response. A bounded standard stream isolates
         // readable completion from upload cancellation; pipe preserves backpressure
         // and retained Buffers. Original stream errors still cancel this reader.
+        // Bodyless requests already ended at HEADERS: keep live/history GETs on
+        // the direct path without another stream or buffering allowance.
         // from() avoids toWeb's Buffer copy. The outer
         // HWM=0 retains the admission credit until the caller consumes/cancels
         // the body, even if HTTP/2 already received END_STREAM.
-        reader = ReadableStream.from(stream.pipe(new PassThrough({ highWaterMark: 16384 }))).getReader();
+        const readable = task.body === null ? stream : stream.pipe(new PassThrough({ highWaterMark: 16384 }));
+        reader = ReadableStream.from(readable).getReader();
         body = new ReadableStream({
           start(controller) { bodyController = controller; resetStall(); },
           async pull(controller) {
