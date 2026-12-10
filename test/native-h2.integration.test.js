@@ -312,6 +312,83 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assertTransportDisposed(pool);
   });
 
+  test('intake workload retries actual early refusals but never an accepted write with a lost ACK', { timeout: 5000 }, async t => {
+    const { runIntakeWorker } = await import('./intake-workload.mjs');
+    const { tableFromIPC } = await import('apache-arrow');
+    let posts = 0, persisted = 0, lose = false;
+    const f = await fixture(t, { settings: { initialWindowSize: 0 }, handle(stream, headers) {
+      if (headers[':method'] === 'GET') {
+        stream.respond({ ':status': 200 });
+        stream.end(JSON.stringify({ protocol: 'boilstream-http-ingest-route-v1', endpoint: f.origin })); return;
+      }
+      posts++;
+      if (posts <= 2) {
+        stream.respond({ ':status': posts === 1 ? 429 : 503, 'content-type': 'application/json', 'retry-after': '1', 'x-retry-after-ms': '100' });
+        stream.end(JSON.stringify({ error: 'busy', code: 'ingestion_capacity', resource: posts === 1 ? 'queue' : 'setup', accepted: false, retry_after_ms: 100 }),
+          () => stream.close(constants.NGHTTP2_NO_ERROR)); return;
+      }
+      stream.session.settings({ initialWindowSize: 262144 });
+      const chunks = []; stream.on('data', chunk => chunks.push(chunk));
+      stream.on('end', () => {
+        const table = tableFromIPC(Buffer.concat(chunks));
+        assert.equal(table.numRows, 4096);
+        assert.deepEqual([table.get(0).worker, table.get(4095).sequence, table.get(4095).value], [2n, 4095n, 2004095n]);
+        persisted += table.numRows;
+        if (lose) stream.destroy(new Error('fixture lost acknowledgement'));
+        else { stream.respond({ ':status': 200 }); stream.end(JSON.stringify({ status: 'success', rows: table.numRows })); }
+      });
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());
+    const options = { fetch: pool.fetch, origin: f.origin, allowedOrigins: [f.origin], token, worker: 2, size: 4096, deadline: performance.now() + 4000 };
+    const accepted = await runIntakeWorker({ ...options, batches: 1 });
+    assert.deepEqual(accepted.map(row => row.outcome), ['refused', 'refused', 'accepted']);
+    assert.equal(posts, 3); assert.equal(persisted, 4096);
+    lose = true;
+    const uncertain = await runIntakeWorker({ ...options, batches: 2 });
+    assert.deepEqual(uncertain.map(row => row.outcome), ['uncertain']);
+    assert.equal(posts, 4); assert.equal(persisted, 8192, 'lost ACK must not replay already accepted rows');
+    assert.equal(f.connections, 1);
+    await pool.close(); assertTransportDisposed(pool);
+  });
+
+  test('owned intake process shares H2 and emits exact worker outcomes without credentials', { timeout: 5000 }, async t => {
+    const { spawn } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+    const { tableFromIPC } = await import('apache-arrow');
+    const rows = [];
+    const f = await fixture(t, { handle(stream, headers) {
+      if (headers[':method'] === 'GET') {
+        stream.respond({ ':status': 200 });
+        stream.end(JSON.stringify({ protocol: 'boilstream-http-ingest-route-v1', endpoint: f.origin })); return;
+      }
+      const chunks = []; stream.on('data', chunk => chunks.push(chunk));
+      stream.on('end', () => {
+        const table = tableFromIPC(Buffer.concat(chunks));
+        rows.push(...table.toArray().map(row => [Number(row.worker), Number(row.sequence), Number(row.value)]));
+        stream.respond({ ':status': 200 }); stream.end(JSON.stringify({ status: 'success', rows: table.numRows }));
+      });
+    } });
+    const child = spawn(process.execPath, [fileURLToPath(new URL('./server.intake.mjs', import.meta.url))], { env: { PATH: process.env.PATH } });
+    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+    let output = '', errors = '';
+    child.stdout.on('data', chunk => { output += chunk; assert.ok(output.length < 1024 * 1024); });
+    child.stderr.on('data', chunk => { errors += chunk; assert.ok(errors.length < 1024 * 1024); });
+    child.stdin.end(JSON.stringify({ ca: process.env.SSE_TEST_CERT, allowedOrigins: [f.origin],
+      tenants: ['private-A', 'private-B'].map(token => ({ origin: f.origin, token })),
+      workersPerTenant: 3, batches: 2, size: 5, concurrency: 2, maximumSeconds: 3 }));
+    const [code] = await once(child, 'close'); assert.equal(code, 0, errors);
+    assert.ok(!output.includes('private-'));
+    const result = JSON.parse(output); assert.equal(result.transport, 'boilstream-consumer/native');
+    assert.deepEqual(Object.keys(result.workers), ['0', '1', '2', '3', '4', '5']);
+    for (const outcomes of Object.values(result.workers)) {
+      assert.deepEqual(outcomes.map(row => [row.outcome, row.accepted_rows]), [['accepted', 5], ['accepted', 5]]);
+    }
+    rows.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    assert.deepEqual(rows, Array.from({ length: 60 }, (_, i) => [Math.floor(i / 10), i % 10, Math.floor(i / 10) * 1000000 + i % 10]));
+    assert.equal(f.connections, 1);
+    assertTransportDisposed({ stats: () => result.resources });
+  });
+
   test('origin eviction is limited to idle sessions and never evicts an admitted stream', { timeout: 5000 }, async t => {
     const a = await fixture(t), b = await fixture(t);
     const pool = createHttp2Fetch({ allowedOrigins: [a.origin, b.origin], ca: a.cert, maxOrigins: 1 }); t.after(() => pool.close());
