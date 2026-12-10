@@ -85,3 +85,10 @@ const live = new BoilStreamLiveConsumer('https://owner.example/stream/v3', {
   onRefreshRequired() {},
 });
 live.close();
+
+const coverageClient = new BoilStreamSnapshotConsumer('https://owner.example/stream/v2', {
+  getToken: () => 'a'.repeat(64), onSnapshotStart() {}, onSnapshot() {},
+  onSnapshotComplete() {}, onSnapshotDiscard() {}, onBatch() {}, onRefreshRequired() {},
+});
+const privateCoverage: Promise<boolean[]> = coverageClient.compareCoverage('g1r.checkpoint', ['g1l.marker'] as const);
+void privateCoverage;

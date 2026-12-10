@@ -499,9 +499,20 @@ checkpoint. A time-dependent policy may require a fresh snapshot; the existing
 `refresh_required` path clears the obsolete cursor before another view starts.
 The SDK rejects mixed raw/private cursors and physical timing in this mode.
 
-Private history coverage is not yet supported by the local coverage helper below;
-it refuses opaque markers instead of inferring coverage from them. Governed history
-requires the server's bounded coverage API and atomic application reconciliation.
+For private history, call `await consumer.compareCoverage(snapshotCursor, liveMarkers)`
+inside `onSnapshotComplete`, before activating the staged view. It sends one finite
+POST to the authenticated owner's `/stream/coverage` API and returns an ordered
+boolean for each marker, preserving duplicates. It accepts at most2048 private live
+markers, bounds the JSON response to32KiB, and uses the consumer's authentication,
+trusted-owner discovery, retry limits, cancellation and deadline. It does not change
+the stream acknowledgement. A failed comparison returns no partial answer; leave
+staging uncommitted. The local helper below deliberately refuses private markers.
+
+Compare a captured overlay set, then atomically replace the governed snapshot and
+reapply uncovered overlays plus any newly arrived overlays. A changed mask or
+omitted row must replace old snapshot state; coverage does not prove equal payloads.
+A foreign authority/runtime marker requires a fresh view, not a local guess that
+it is uncovered. Atomic application reconciliation remains the application's job.
 
 To reconcile a separate v2 snapshot with live batches, use
 `createLiveHistoryCoverage(snapshotCursor, context.liveIdentity)` inside

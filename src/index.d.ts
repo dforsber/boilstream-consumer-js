@@ -108,6 +108,10 @@ export declare class BoilStreamSnapshotConsumer {
   constructor(url: string, options: SubscriptionOptions);
   get cursor(): ReplayCursor | undefined;
   get schema(): Schema | null;
+  /** Compare at most 2048 private live markers against a completed private snapshot.
+   * Preserves order/duplicates. Uses the same authentication, routing and lifetime.
+   * Failure returns no partial answer; this never changes the applied stream cursor. */
+  compareCoverage(history: ReplayCursor, live: readonly LiveCursor[]): Promise<boolean[]>;
   /** Single use. retry_exhausted preserves the cursor and matching committed view for a new consumer. */
   run(): Promise<void>;
   /** Aborts network I/O; run waits for the current application callback to settle. */

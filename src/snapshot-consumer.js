@@ -62,6 +62,24 @@ function delay(milliseconds, signal) {
   });
 }
 
+/** Bounded finite JSON transport, shared by discovery and coverage. */
+async function finiteJson(response, controller, timeout, limit, code) {
+  if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json' ||
+      !response.body) fail(code);
+  const reader = response.body.getReader(), decoder = new TextDecoder('utf-8', { fatal: true });
+  let text = '', bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await io(() => reader.read(), controller, timeout);
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > limit) fail(code);
+      try { text += decoder.decode(value, { stream: true }); } catch { fail(code); }
+    }
+    try { return text + decoder.decode(); } catch { fail(code); }
+  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+}
+
 /**
  * Explicit v2 snapshot/resume client. Construct, then await run(). Application
  * callbacks may be async; only their successful completion commits a cursor.
@@ -69,7 +87,7 @@ function delay(milliseconds, signal) {
 export class BoilStreamSnapshotConsumer {
   #url; #options; #fetch; #controller = new AbortController();
   #cursor; #schema = null; #running = false; #provisional = false;
-  #progress = 0; #routing; #reauthenticateStream = false;
+  #progress = 0; #routing; #reauthenticateStream = false; #comparing = false;
 
   constructor(url, options) {
     let endpoint;
@@ -124,28 +142,11 @@ export class BoilStreamSnapshotConsumer {
   async run() {
     if (this.#running) fail('already_started');
     this.#running = true;
-    let failures = 0, unauthorized = false, authFailures = 0;
     try {
-      while (!this.#controller.signal.aborted) {
-        const before = this.#progress;
-        try { await this.#connection(unauthorized); }
-        catch (error) {
-          if (error instanceof Retry && this.#controller.signal.aborted) break;
-          if (!(error instanceof Retry)) throw error;
-          await this.#discard();
-          if (this.#progress !== before) failures = 0;
-          unauthorized = error.unauthorized;
-          authFailures = unauthorized ? authFailures + 1 : 0;
-          if (authFailures > 1) fail('authentication_failed');
-          if (++failures > this.#options.maxRetries) {
-            fail(unauthorized ? 'authentication_failed' : 'retry_exhausted');
-          }
-          const cap = Math.min(this.#options.retryMaxMs, this.#options.retryMinMs * 2 ** Math.min(failures - 1, 16));
-          const jitter = this.#options.retryMinMs + Math.random() * (cap - this.#options.retryMinMs);
-          await delay(Math.min(this.#options.retryMaxMs, Math.max(jitter, error.delay)), this.#controller.signal);
-        }
-      }
+      await this.#retry(unauthorized => this.#connection(unauthorized),
+        () => this.#discard(), () => this.#progress);
     } catch (error) {
+      if (error instanceof Retry && this.#controller.signal.aborted) return;
       this.close();
       // Transport exhaustion says nothing about the validity of applied data.
       // Every Retry already discarded provisional staging. A new consumer may
@@ -164,6 +165,79 @@ export class BoilStreamSnapshotConsumer {
     } finally {
       await this.#discard();
     }
+  }
+
+  // One retry policy for streaming and finite authenticated operations.
+  async #retry(operation, onRetry = async () => {}, progress = () => 0) {
+    let failures = 0, unauthorized = false, authFailures = 0;
+    while (!this.#controller.signal.aborted) {
+      const before = progress();
+      try { return await operation(unauthorized); }
+      catch (error) {
+        if (!(error instanceof Retry) || this.#controller.signal.aborted) throw error;
+        await onRetry();
+        if (progress() !== before) failures = 0;
+        unauthorized = error.unauthorized;
+        authFailures = unauthorized ? authFailures + 1 : 0;
+        if (authFailures > 1) fail('authentication_failed');
+        if (++failures > this.#options.maxRetries) {
+          fail(unauthorized ? 'authentication_failed' : 'retry_exhausted');
+        }
+        const cap = Math.min(this.#options.retryMaxMs, this.#options.retryMinMs * 2 ** Math.min(failures - 1, 16));
+        const jitter = this.#options.retryMinMs + Math.random() * (cap - this.#options.retryMinMs);
+        await delay(Math.min(this.#options.retryMaxMs, Math.max(jitter, error.delay)), this.#controller.signal);
+      }
+    }
+    throw new Retry();
+  }
+
+  /** Authenticated opaque coverage; call before committing a governed snapshot.
+   * Does not change the stream cursor or decode private physical coordinates. */
+  async compareCoverage(history, live) {
+    if (!privateReplayCursorValid(history) || !Array.isArray(live) || live.length > 2048) fail('invalid_coverage');
+    for (const marker of live) if (!privateLiveCursorValid(marker)) fail('invalid_coverage');
+    if (this.#comparing) fail('coverage_in_progress');
+    if (this.#controller.signal.aborted) fail('closed');
+    // Capture input synchronously so caller mutation cannot change a retry.
+    const count = live.length, body = JSON.stringify({ history, live });
+    this.#comparing = true;
+    let endpoint = this.#url, reauthenticate = false;
+    try {
+      return await this.#retry(async unauthorized => {
+        const controller = new AbortController();
+        const closed = () => controller.abort();
+        this.#controller.signal.addEventListener('abort', closed, { once: true });
+        if (this.#controller.signal.aborted) controller.abort();
+        const o = this.#options, signal = controller.signal;
+        const timer = setTimeout(closed, o.ioTimeoutMs);
+        let response;
+        try {
+          const token = await io(() => o.getToken({ signal, unauthorized }), controller, o.ioTimeoutMs);
+          if (typeof token !== 'string' || !/^(?:[A-Fa-f0-9]{64}|[A-Fa-f0-9]{128})$/.test(token)) fail('invalid_credential');
+          if (this.#routing && !reauthenticate) endpoint = await this.#discover(token, controller);
+          response = await io(() => this.#fetch(endpoint.replace(/\/stream\/v[23]$/, '/stream/coverage'), {
+            method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body, signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
+          }), controller, o.ioTimeoutMs, discardResponse);
+          if (response.status === 401) reauthenticate = true;
+          else if (response.status === 200 || response.status === 421) reauthenticate = false;
+          this.#checkResponse(response, false);
+          const text = await finiteJson(response, controller, o.ioTimeoutMs, 32768, 'invalid_coverage');
+          let result;
+          try { result = JSON.parse(text); } catch { fail('invalid_coverage'); }
+          if (!result || Object.keys(result).length !== 1 || !Array.isArray(result.covered) ||
+              result.covered.length !== count || !result.covered.every(value => typeof value === 'boolean')) fail('invalid_coverage');
+          return result.covered;
+        } finally {
+          clearTimeout(timer); controller.abort();
+          this.#controller.signal.removeEventListener('abort', closed);
+          if (response?.body && !response.body.locked) await response.body.cancel().catch(() => {});
+        }
+      });
+    } catch (error) {
+      if (this.#controller.signal.aborted) fail('closed');
+      throw error instanceof StreamError ? error : new StreamError('protocol_failed');
+    } finally { this.#comparing = false; }
   }
 
   #checkResponse(response, stream) {
@@ -185,7 +259,7 @@ export class BoilStreamSnapshotConsumer {
 
   async #discover(token, controller) {
     const o = this.#options;
-    let response, reader;
+    let response;
     // One finite discovery deadline, including slow/trickled response bodies.
     const timer = setTimeout(() => controller.abort(), o.ioTimeoutMs);
     try {
@@ -194,27 +268,13 @@ export class BoilStreamSnapshotConsumer {
         signal: controller.signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
       }), controller, o.ioTimeoutMs, discardResponse);
       this.#checkResponse(response, false);
-      if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json' ||
-          !response.body) fail('invalid_owner_route');
-      reader = response.body.getReader();
-      const decoder = new TextDecoder('utf-8', { fatal: true });
-      let text = '', bytes = 0;
-      for (;;) {
-        const { done, value } = await io(() => reader.read(), controller, o.ioTimeoutMs);
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > 4096) fail('invalid_owner_route');
-        try { text += decoder.decode(value, { stream: true }); }
-        catch { fail('invalid_owner_route'); }
-      }
-      try { text += decoder.decode(); } catch { fail('invalid_owner_route'); }
+      const text = await finiteJson(response, controller, o.ioTimeoutMs, 4096, 'invalid_owner_route');
       const endpoint = decodeOwnerRoute(text, this.#routing.trustedOrigins);
       if (!endpoint) fail('invalid_owner_route');
       return o.mode === 'live' ? endpoint.replace(/\/stream\/v2$/, '/stream/v3') : endpoint;
     } finally {
       clearTimeout(timer);
-      if (reader) { await reader.cancel().catch(() => {}); reader.releaseLock(); }
-      else if (response?.body) await response.body.cancel().catch(() => {});
+      if (response?.body && !response.body.locked) await response.body.cancel().catch(() => {});
     }
   }
 

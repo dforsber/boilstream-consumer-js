@@ -110,3 +110,35 @@ test('dynamic-policy refresh refusal drops the old cursor before any history can
   await assert.rejects(client.run(), { code: 'refresh_required' });
   assert.equal(client.cursor, undefined); assert.equal(refreshed, 1);
 });
+
+test('snapshot acknowledgement waits for authenticated coverage and discards on refusal', async () => {
+  for (const status of [200, 403]) {
+    let client, checks = 0, discarded = 0, applied = 0;
+    const marker = `g1l.${Buffer.alloc(37, 4).toString('base64url')}`;
+    client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2', options({
+      fetch: async (url, init) => {
+        if (url.endsWith('/stream/coverage')) {
+          checks++;
+          assert.equal(client.cursor, undefined);
+          assert.deepEqual(JSON.parse(init.body), { history: cut, live: [marker] });
+          return status === 200 ? Response.json({ covered: [true] }) : new Response(null, { status });
+        }
+        return response(events);
+      },
+      async onSnapshotComplete(cursor) {
+        const covered = await client.compareCoverage(cursor, [marker]);
+        assert.deepEqual(covered, [true]); assert.equal(client.cursor, undefined);
+        applied++; client.close();
+      },
+      onSnapshotDiscard() { discarded++; },
+    }));
+    if (status === 200) {
+      await client.run(); assert.equal(client.cursor, cut);
+      assert.deepEqual([checks, discarded, applied], [1, 0, 1]);
+    } else {
+      await assert.rejects(client.run(), { code: 'application_failed' });
+      assert.equal(client.cursor, undefined);
+      assert.deepEqual([checks, discarded, applied], [1, 1, 0]);
+    }
+  }
+});
