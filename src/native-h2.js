@@ -6,7 +6,6 @@ function mark(task, phase, extra = {}) {
   if (task.timing) requestTiming.publish({ id: task.timing.id, phase,
     elapsedMs: performance.now() - task.timing.started, ...extra });
 }
-import { Readable } from 'node:stream';
 import { canonicalHttpsOrigin, trustedOwnerOrigin } from './stream-routing.js';
 import { nextRequest } from './native-h2-policy.js';
 
@@ -151,7 +150,7 @@ export function createHttp2Fetch(options = {}) {
     holder.active++; entry.active++;
     if (task.longLived) { holder.live++; entry.live++; }
     holder.tasks.add(task);
-    let transportClosed = false, bodyDone = false, responded = false, failed = false, retired = false;
+    let transportClosed = false, bodyDone = false, responded = false, failed = false, retired = false, uploadStopped = false;
     let reader, uploadReader, bodyController, stall;
     const retire = () => {
       if (retired || !bodyDone || !transportClosed) return;
@@ -182,7 +181,14 @@ export function createHttp2Fetch(options = {}) {
       stream.destroy();
     };
     stream.on('error', () => task.cancel(failure('stream_failed')));
-    stream.on('aborted', () => task.cancel(failure('stream_aborted')));
+    stream.on('aborted', () => {
+      // A server can complete its response and stop an unfinished request with
+      // NO_ERROR. Preserve response-body validation; only stop the upload half.
+      if (responded && stream.rstCode === constants.NGHTTP2_NO_ERROR) {
+        uploadStopped = true;
+        cancelReader(uploadReader);
+      } else task.cancel(failure('stream_aborted'));
+    });
     stream.on('close', () => {
       transportClosed = true;
       if (!responded || stream.rstCode !== constants.NGHTTP2_NO_ERROR) task.cancel(failure('stream_closed'));
@@ -210,10 +216,13 @@ export function createHttp2Fetch(options = {}) {
         stall = setTimeout(() => task.cancel(failure('reader_stalled')), limits.stallTimeoutMs);
         retire();
       } else {
-        // Node and the inner web stream each have finite buffering. The outer
+        // The standard async iterator observes the readable half only. toWeb
+        // observes both halves of a Duplex and loses a complete early response
+        // when the server stops the unfinished upload. Node buffering is bounded;
+        // from() pulls one retained chunk at a time without copying Buffers. The outer
         // HWM=0 retains the admission credit until the caller consumes/cancels
         // the body, even if HTTP/2 already received END_STREAM.
-        reader = Readable.toWeb(stream, { strategy: { highWaterMark: 65536, size: chunk => chunk.byteLength } }).getReader();
+        reader = ReadableStream.from(stream).getReader();
         body = new ReadableStream({
           start(controller) { bodyController = controller; resetStall(); },
           async pull(controller) {
@@ -245,17 +254,17 @@ export function createHttp2Fetch(options = {}) {
           bytes += chunk.byteLength;
           if (bytes > limits.maxBodyBytes) throw failure('body_limit');
           for (let offset = 0; offset < chunk.byteLength; offset += 16384) {
-            if (failed) return;
+            if (failed || uploadStopped) return;
             if (!stream.write(chunk.subarray(offset, offset + 16384))) await drain();
           }
         };
         if (task.body instanceof ReadableStream) {
           uploadReader = task.body.getReader();
-          try { for (;;) { const { done, value } = await uploadReader.read(); if (done || failed) break; await write(value); } }
+          try { for (;;) { const { done, value } = await uploadReader.read(); if (done || failed || uploadStopped) break; await write(value); } }
           finally { uploadReader.releaseLock(); }
         } else await write(task.body);
-        if (!failed) stream.end();
-      })().catch(() => task.cancel(failure('upload_failed')));
+        if (!failed && !uploadStopped) stream.end();
+      })().catch(() => { if (!uploadStopped) task.cancel(failure('upload_failed')); });
     }
   }
 

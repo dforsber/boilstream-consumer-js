@@ -418,6 +418,12 @@ its replacement. Credentials never select a pool entry. TLS verification stays
 enabled; `ca` selects a private trust store when needed. This native entry has no
 HTTP/1 fallback, redirect following, or automatic request replay.
 
+A complete early HTTP response remains readable when the server stops an
+unfinished upload with `NO_ERROR`. The upload source is cancelled and released;
+truncated responses and error resets still fail. The transport never retries
+the request: callers must validate the server's full non-admission contract
+before deciding whether a write can be attempted again.
+
 Defaults bound each origin to 64 retained responses, with one slot reserved for
 finite discovery/ingestion; the pool holds at most 8 origins and 64 pending
 requests (8 MiB of queued byte bodies). Queue/connection/response-header setup

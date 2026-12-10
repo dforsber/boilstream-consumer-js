@@ -236,6 +236,54 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(f.requests.length, 2);
   });
 
+  test('complete early refusal survives NO_ERROR reset during a flow-controlled upload', { timeout: 5000 }, async t => {
+    const refusal = { error: 'setup busy', code: 'ingestion_capacity', resource: 'setup', accepted: false, retry_after_ms: 100 };
+    const f = await fixture(t, { settings: { initialWindowSize: 0 }, handle(stream, headers) {
+      if (headers[':method'] === 'GET') { stream.respond({ ':status': 200 }); stream.end('{}'); return; }
+      stream.respond({ ':status': 503, 'content-type': 'application/json', 'retry-after': '1', 'x-retry-after-ms': '100' });
+      stream.end(JSON.stringify(refusal), () => stream.close(constants.NGHTTP2_NO_ERROR));
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());
+    let cancelled = 0;
+    const bytes = new Uint8Array(128 * 1024);
+    const producer = new ReadableStream({ pull(controller) { controller.enqueue(bytes); }, cancel() { cancelled++; } });
+    for (const [index, body] of [bytes, producer].entries()) {
+      const response = await pool.fetch(`${f.origin}/ingest/${token}`, { method: 'POST', body });
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), refusal);
+      assert.equal(f.requests.length, index + 1, 'an early refusal does not authorize transport replay');
+      await waitFor(() => pool.stats().active === 0);
+    }
+    assert.equal(cancelled, 1, 'stopped upload must release its source');
+    assert.equal(producer.locked, false);
+    assert.equal(await (await pool.fetch(`${f.origin}/healthy`)).text(), '{}');
+    assert.equal(f.connections, 1, 'stopping one upload preserves the connection');
+    await pool.close();
+    assertTransportDisposed(pool);
+  });
+
+  test('early response truncation and error resets never become complete refusals', { timeout: 5000 }, async t => {
+    const f = await fixture(t, { settings: { initialWindowSize: 0 }, handle(stream, headers) {
+      const path = headers[':path'];
+      if (path === '/no-headers') { stream.close(constants.NGHTTP2_NO_ERROR); return; }
+      stream.respond({ ':status': 503, 'content-type': 'application/json',
+        ...(path === '/short-body' ? { 'content-length': '1000' } : {}) });
+      if (path === '/error-reset') stream.write('{}', () => stream.destroy(new Error('fixture interrupted response')));
+      else stream.end(path === '/invalid-json' ? '{"accepted":false' : '{}',
+        () => stream.close(constants.NGHTTP2_NO_ERROR));
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());
+    for (const path of ['/no-headers', '/short-body', '/invalid-json', '/error-reset']) {
+      await assert.rejects(async () => {
+        const response = await pool.fetch(`${f.origin}${path}`, { method: 'POST', body: new Uint8Array(128 * 1024) });
+        await response.json();
+      }, undefined, path);
+    }
+    assert.equal(f.requests.length, 4, 'incomplete replies must never replay requests');
+    await pool.close();
+    assertTransportDisposed(pool);
+  });
+
   test('origin eviction is limited to idle sessions and never evicts an admitted stream', { timeout: 5000 }, async t => {
     const a = await fixture(t), b = await fixture(t);
     const pool = createHttp2Fetch({ allowedOrigins: [a.origin, b.origin], ca: a.cert, maxOrigins: 1 }); t.after(() => pool.close());
