@@ -1,4 +1,4 @@
-import { liveCursorValid, liveReadyValid } from './live-history.js';
+import { liveCursorValid, liveReadyValid, privateLiveCursorValid } from './live-history.js';
 import { createParser } from 'eventsource-parser';
 import { decodeArrowIPC, decodeBinaryArrowIPC } from './decoder.js';
 import { BinaryFrameDecoder, BINARY_CONTENT_TYPE, BINARY_VERSION_HEADER } from './binary-frame.js';
@@ -247,8 +247,9 @@ export class BoilStreamSnapshotConsumer {
           response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== (binary ? BINARY_CONTENT_TYPE : 'text/event-stream') || !response.body) fail('protocol_mismatch');
       const historyIdentity = response.headers.get('x-boilstream-live-identity') ?? undefined;
       if (historyIdentity !== undefined && !liveReadyValid(historyIdentity)) fail('invalid_cursor');
+      if (!liveMode && historyIdentity?.startsWith('g1i.')) fail('protocol_mismatch');
       reader = response.body.getReader();
-      let stage = liveMode ? 'live-ready' : 'schema', timing, liveIdentity;
+      let stage = liveMode ? 'live-ready' : 'schema', timing, liveIdentity, privateLive = false;
       const initial = this.#cursor === undefined;
       if (initial && !liveMode) {
         this.#provisional = true;
@@ -290,9 +291,15 @@ export class BoilStreamSnapshotConsumer {
             const { event: kind, id, data } = event;
             if (kind === 'refresh-required') fail('refresh_required');
             if (kind === 'live-ready') {
-              if (!liveMode || stage !== 'live-ready' || !cursorValid(id) || !id.endsWith('.3.0000000000000000') || data !== '{}') fail('invalid_control');
-              liveIdentity = id.slice(0, 70);
-              if (this.#cursor !== undefined && this.#cursor.slice(0, 70) !== liveIdentity) fail('refresh_required');
+              if (!liveMode || stage !== 'live-ready' || !liveReadyValid(id) || data !== '{}') fail('invalid_control');
+              privateLive = id.startsWith('g1i.');
+              if ((privateLive || historyIdentity !== undefined) && historyIdentity !== id) fail('invalid_control');
+              liveIdentity = privateLive ? undefined : id.slice(0, 70);
+              // Sealed identities have random nonces; only the authenticated server
+              // can validate their relationship. Do not compare ciphertext prefixes.
+              if (this.#cursor !== undefined && (privateLive
+                  ? !privateLiveCursorValid(this.#cursor)
+                  : this.#cursor.slice(0, 70) !== liveIdentity)) fail('refresh_required');
               await this.#callback('onLiveStart', { cursor: id, previousCursor: this.#cursor,
                 historyIncluded: false, signal: this.#controller.signal });
               stage = 'schema';
@@ -303,7 +310,7 @@ export class BoilStreamSnapshotConsumer {
               continue;
             }
             if (kind === 'timing') {
-              if (!o.serverTiming || stage !== 'live' || timing || id !== undefined || data.length > 24 * 1024) fail('invalid_timing');
+              if (privateLive || !o.serverTiming || stage !== 'live' || timing || id !== undefined || data.length > 24 * 1024) fail('invalid_timing');
               try { timing = JSON.parse(data); } catch { fail('invalid_timing'); }
               if (timing?.version !== (liveMode ? 2 : 1) || !cursorValid(timing.cursor) || !Array.isArray(timing.samples) ||
                   timing.samples.length === 0 || timing.samples.length > 64) fail('invalid_timing');
@@ -354,7 +361,7 @@ export class BoilStreamSnapshotConsumer {
             } else if (kind === 'snapshot') {
               if (stage !== 'snapshot' || id !== undefined) fail('invalid_snapshot');
             } else if (stage !== 'live' || !cursorValid(id) || id === this.#cursor ||
-                (liveMode && (id.slice(0, 70) !== liveIdentity || id[70] === '3'))) fail('invalid_batch');
+                (liveMode && (privateLive ? !privateLiveCursorValid(id) : id.slice(0, 70) !== liveIdentity || id[70] === '3'))) fail('invalid_batch');
             let table;
             try { table = (binary ? decodeBinaryArrowIPC : decodeArrowIPC)(data, o.arrowOptions); } catch { fail('invalid_arrow'); }
             if (kind === 'schema') {

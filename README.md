@@ -484,6 +484,18 @@ preparation, preparation to fanout, and fanout to HTTP event enqueue. These phas
 exclude future persistence/catalog work. The callback exposes their sum interval
 as `ingress_to_live_enqueue_us`; client/network scheduling remains outside that clock.
 
+Governed v3 streams use opaque `g1i.` ready markers and `g1l.` batch cursors.
+The SDK carries them unchanged; only the authenticated server validates their
+principal, source and authority binding. Private ready markers must match the
+response's `x-boilstream-live-identity` header. They contain random nonces, so
+ciphertext equality across connections cannot prove identity or coverage. These
+streams never accept physical server timing. Failed application callbacks still
+invalidate the cursor, and reconnects still require a separate history read.
+
+Private history coverage is not yet supported by the local coverage helper below;
+it refuses opaque markers instead of inferring coverage from them. Governed history
+requires the server's bounded coverage API and atomic application reconciliation.
+
 To reconcile a separate v2 snapshot with live batches, use
 `createLiveHistoryCoverage(snapshotCursor, context.liveIdentity)` inside
 `onSnapshotComplete`. It returns `covers(liveBatchCursor)`: replace covered whole

@@ -1,3 +1,4 @@
+import { liveCursorValid, liveReadyValid } from './live-history.js';
 // Binary v1 envelopes; the Arrow IPC payload is unchanged. Cursor/control
 // metadata is separate so the server can share one encoded payload per batch.
 export const BINARY_CONTENT_TYPE = 'application/vnd.boilstream.arrow-stream';
@@ -9,7 +10,7 @@ const names = ['', 'schema', 'snapshot', 'snapshot-complete', 'batch', 'heartbea
 const padded = size => (size + 7) & ~7;
 const text = new TextDecoder('utf-8', { fatal: true });
 const fail = () => { throw new Error('Invalid binary stream frame'); };
-const cursorValid = value => /^r1\.[A-Za-z0-9_-]+$/.test(value) || /^l1\.[0-9a-f]{32}\.[0-9a-f]{16}\.[0-9a-f]{16}\.[0-3]\.[0-9a-f]{16}$/.test(value);
+const cursorValid = value => /^r1\.[A-Za-z0-9_-]+$/.test(value) || liveCursorValid(value) || liveReadyValid(value);
 
 function parseHeader(bytes, maxPayload) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

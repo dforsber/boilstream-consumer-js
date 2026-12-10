@@ -1,7 +1,11 @@
 // History stays a separate read. Only its completed, exact r1 coverage can
 // replace live batches; the response's l1 binding prevents cross-restart reuse.
-export const liveCursorValid = value => typeof value === 'string' && /^l1\.[0-9a-f]{32}\.[0-9a-f]{16}\.[0-9a-f]{16}\.[0-3]\.[0-9a-f]{16}$/.test(value);
-export const liveReadyValid = value => liveCursorValid(value) && value.endsWith('.3.0000000000000000');
+const rawLiveCursorValid = value => typeof value === 'string' && value.length === 88 && /^l1\.[0-9a-f]{32}\.[0-9a-f]{16}\.[0-9a-f]{16}\.[0-3]\.[0-9a-f]{16}$/.test(value);
+// Syntax only: the authenticated server owns decryption, source binding and admission.
+export const privateLiveCursorValid = value => typeof value === 'string' && value.length === 54 && /^g1l\.[A-Za-z0-9_-]{50}$/.test(value);
+const privateLiveReadyValid = value => typeof value === 'string' && value.length === 54 && /^g1i\.[A-Za-z0-9_-]{50}$/.test(value);
+export const liveCursorValid = value => rawLiveCursorValid(value) || privateLiveCursorValid(value);
+export const liveReadyValid = value => privateLiveReadyValid(value) || (rawLiveCursorValid(value) && value.endsWith('.3.0000000000000000'));
 
 /** Parse once per completed history snapshot; retains at most 256 small ranges.
  * Returned predicate reads no payloads and allocates no message collection.
@@ -9,7 +13,7 @@ export const liveReadyValid = value => liveCursorValid(value) && value.endsWith(
  */
 export function createLiveHistoryCoverage(snapshotCursor, liveIdentity) {
   const invalid = () => { throw new TypeError('Invalid or incompatible history/live coverage'); };
-  if (!liveReadyValid(liveIdentity) || typeof snapshotCursor !== 'string' ||
+  if (!liveReadyValid(liveIdentity) || !liveIdentity.startsWith('l1.') || typeof snapshotCursor !== 'string' ||
       snapshotCursor.length > 8192 || !/^r1\.[A-Za-z0-9_-]+$/.test(snapshotCursor)) invalid();
   const encoded = snapshotCursor.slice(3);
   let raw;
