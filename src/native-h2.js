@@ -1,5 +1,6 @@
 import { connect, constants, sensitiveHeaders } from 'node:http2';
 import { channel } from 'node:diagnostics_channel';
+import { PassThrough } from 'node:stream';
 const requestTiming = channel('boilstream.http2.request');
 let nextTimingId = 0;
 function mark(task, phase, extra = {}) {
@@ -224,13 +225,14 @@ export function createHttp2Fetch(options = {}) {
         stall = setTimeout(() => task.cancel(failure('reader_stalled')), limits.stallTimeoutMs);
         retire();
       } else {
-        // The standard async iterator observes the readable half only. toWeb
-        // observes both halves of a Duplex and loses a complete early response
-        // when the server stops the unfinished upload. Node buffering is bounded;
-        // from() pulls one retained chunk at a time without copying Buffers. The outer
+        // HTTP2's request-aborted event can make even its readable-only async
+        // iterator reject a complete response. A bounded standard stream isolates
+        // readable completion from upload cancellation; pipe preserves backpressure
+        // and retained Buffers. Original stream errors still cancel this reader.
+        // from() avoids toWeb's Buffer copy. The outer
         // HWM=0 retains the admission credit until the caller consumes/cancels
         // the body, even if HTTP/2 already received END_STREAM.
-        reader = ReadableStream.from(stream).getReader();
+        reader = ReadableStream.from(stream.pipe(new PassThrough({ highWaterMark: 16384 }))).getReader();
         body = new ReadableStream({
           start(controller) { bodyController = controller; resetStall(); },
           async pull(controller) {

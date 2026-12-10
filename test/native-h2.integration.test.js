@@ -237,11 +237,13 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
   });
 
   test('complete early refusal survives NO_ERROR reset during a flow-controlled upload', { timeout: 5000 }, async t => {
-    const refusal = { error: 'setup busy', code: 'ingestion_capacity', resource: 'setup', accepted: false, retry_after_ms: 100 };
+    const refusal = { error: 'setup busy '.repeat(1024), code: 'ingestion_capacity', resource: 'setup', accepted: false, retry_after_ms: 100 };
     const f = await fixture(t, { settings: { initialWindowSize: 0 }, handle(stream, headers) {
       if (headers[':method'] === 'GET') { stream.respond({ ':status': 200 }); stream.end('{}'); return; }
       stream.respond({ ':status': 503, 'content-type': 'application/json', 'retry-after': '1', 'x-retry-after-ms': '100' });
-      stream.end(JSON.stringify(refusal), () => stream.close(constants.NGHTTP2_NO_ERROR));
+      const encoded = JSON.stringify(refusal), split = Math.floor(encoded.length / 2);
+      stream.write(encoded.slice(0, split), () => setImmediate(() =>
+        stream.end(encoded.slice(split), () => stream.close(constants.NGHTTP2_NO_ERROR))));
     } });
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());
     let cancelled = 0;
