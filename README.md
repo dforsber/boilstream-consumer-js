@@ -242,6 +242,22 @@ start from scratch. A supplied `cursor` must match already committed application
 state; persisting only the cursor can lose data. This is not an exactly-once side
 effect guarantee.
 
+For local batched persistence, binary `onSnapshot` and `onBatch` contexts expose
+`arrowIPC`, the validated original `Uint8Array` view. Treat it as immutable and
+charge retained buffers to your queue budget. Contiguous input is shared; fragmented
+wire input still needs the decoder's existing bounded assembly. SSE leaves this
+field undefined. This avoids application re-encoding, not all transport/IPC copies.
+
+An optional `getResumeCursor({ signal, previousCursor })` supplies the application's
+durable replay checkpoint before each `/stream/v2` connection attempt. This is for
+callbacks that accept data into a bounded pending queue before a batched local
+commit. Commit data and cursor atomically; return that saved cursor here. The SDK's
+`cursor` still tracks successful callbacks, so pending data can be redelivered on
+retry. Deduplicate it in the application. Returning `undefined` starts a fresh
+snapshot; errors refuse the attempt without using an old checkpoint. The callback
+has the ordinary connection deadline/cancellation and does no per-batch work.
+Live-only `/stream/v3` cursors cannot provide this recovery and reject the option.
+
 Only one callback runs at a time. `close()` aborts network I/O, but waits for the
 active application callback to settle; it cannot forcibly cancel arbitrary app
 code. Callbacks receive an abort signal and must settle cooperatively. A successful

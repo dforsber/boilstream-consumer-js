@@ -122,3 +122,27 @@ test('private history refuses a raw completion cursor', async () => {
   await assert.rejects(client.run(), { code: 'invalid_snapshot' });
   assert.equal(completed, 0); assert.equal(client.cursor, undefined);
 });
+
+
+test('governed live exposes validated binary IPC but does not manufacture it for SSE', async () => {
+  for (const format of ['binary','sse']) {
+    let client, seen=0;
+    client=new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+      format, fetch:async()=>response(events,format),
+      onBatch(t,id,context) {
+        assert.equal(id,batch); assert.equal(t.numRows,2);
+        if (format==='binary') assert.deepEqual(context.arrowIPC,data);
+        else assert.equal(context.arrowIPC,undefined);
+        seen++; client.close();
+      },
+    }));
+    await client.run(); assert.equal(seen,1);
+  }
+});
+
+
+test('live-only subscriptions reject durable replay callbacks', () => {
+  assert.throws(()=>new BoilStreamLiveConsumer('https://owner.invalid/stream/v3',options({
+    getResumeCursor:()=>batch,
+  })),{code:'invalid_options'});
+});

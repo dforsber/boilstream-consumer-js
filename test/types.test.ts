@@ -81,7 +81,7 @@ import { BoilStreamLiveConsumer } from 'boilstream-consumer';
 const live = new BoilStreamLiveConsumer('https://owner.example/stream/v3', {
   getToken: () => 'a'.repeat(64),
   onLiveStart({ historyIncluded, previousCursor }) { const absent: false = historyIncluded; void [absent, previousCursor]; },
-  onBatch(_table, _cursor, { serverTiming }) { const phases = serverTiming?.[0].pipeline_us; void phases; },
+  onBatch(_table, _cursor, { serverTiming, arrowIPC }) { const phases = serverTiming?.[0].pipeline_us; const raw: Uint8Array | undefined = arrowIPC; void [phases, raw]; },
   onRefreshRequired() {},
 });
 live.close();
@@ -92,3 +92,14 @@ const coverageClient = new BoilStreamSnapshotConsumer('https://owner.example/str
 });
 const privateCoverage: Promise<boolean[]> = coverageClient.compareCoverage('g1r.checkpoint', ['g1l.marker'] as const);
 void privateCoverage;
+
+const binaryContext: import('../src/index.js').ArrowBatchContext = { signal: new AbortController().signal };
+const originalIPC: Uint8Array | undefined = binaryContext.arrowIPC;
+void originalIPC;
+
+const durableResume: import('../src/index.js').SnapshotConsumerOptions['getResumeCursor'] =
+  async ({ signal, previousCursor }) => { signal.throwIfAborted(); return previousCursor; };
+void durableResume;
+// @ts-expect-error Live-only cursors cannot provide a durable replay checkpoint.
+const invalidLiveResume: import('../src/index.js').LiveConsumerOptions['getResumeCursor'] = durableResume;
+void invalidLiveResume;

@@ -142,3 +142,75 @@ test('snapshot acknowledgement waits for authenticated coverage and discards on 
     }
   }
 });
+
+
+test('batched persistence retries from the durable checkpoint rather than accepted pending rows', async () => {
+  let client, attempts=0, callbacks=0, durable=cut;
+  const resumed=[], previous=[];
+  client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+    cursor:cut, maxRetries:2, retryMinMs:1, retryMaxMs:1,
+    getResumeCursor({signal, previousCursor}) {
+      assert.equal(signal.aborted,false); previous.push(previousCursor); return durable;
+    },
+    fetch:async(_url,init)=>{
+      resumed.push(init.headers['Last-Event-ID']); attempts++;
+      return response([['schema',schema,durable],['batch',data, attempts===3 ? checkpoint(4) : next]]);
+    },
+    onSnapshotStart(){ assert.fail('known durable cut must not replay all history'); },
+    onBatch(_table,id) {
+      callbacks++;
+      if(callbacks===2) durable=id; // First queued batch was lost before its local COMMIT.
+      if(callbacks===3) client.close();
+    },
+  }));
+  await client.run();
+  assert.deepEqual(resumed,[cut,cut,next]);
+  assert.deepEqual(previous,[cut,next,next]);
+  assert.equal(callbacks,3); assert.equal(client.cursor,checkpoint(4));
+});
+
+test('invalid durable cursors and failed checkpoint reads never open a transport', async () => {
+  for(const cursor of [null, 1, {}, ready, 'r1.'+'a'.repeat(8192)]) {
+    let requests=0;
+    const client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+      cursor:cut, getResumeCursor:()=>cursor,
+      fetch:async()=>{requests++; return response(events);},
+    }));
+    await assert.rejects(client.run(),{code:'invalid_cursor'});
+    assert.equal(requests,0);
+  }
+  let requests=0;
+  const client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+    cursor:cut, maxRetries:3, retryMinMs:1, retryMaxMs:1, getResumeCursor:()=>{throw Error('private database details');},
+    fetch:async()=>{requests++; return response(events);},
+  }));
+  await assert.rejects(client.run(),{code:'application_failed'});
+  assert.equal(requests,0);
+});
+
+test('closing a pending durable checkpoint read aborts it and never connects on late completion', async () => {
+  let entered, finish, suppliedSignal, requests=0;
+  const started=new Promise(resolve=>{entered=resolve;});
+  const pending=new Promise(resolve=>{finish=resolve;});
+  const client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+    getResumeCursor:({signal})=>{suppliedSignal=signal;entered();return pending;},
+    fetch:async()=>{requests++; return response(events);},
+  }));
+  const running=client.run(); await started; client.close(); await running;
+  assert.equal(suppliedSignal.aborted,true);
+  finish(next); await Promise.resolve();
+  assert.equal(requests,0); assert.equal(client.cursor,undefined);
+});
+
+
+test('durable cursor callbacks are replay-only and remain bounded by the connection deadline', async () => {
+  for(const getResumeCursor of [1,null,'cursor'])
+    assert.throws(()=>new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({getResumeCursor})),{code:'invalid_options'});
+  let requests=0, signal;
+  const client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+    ioTimeoutMs:20, getResumeCursor:context=>{signal=context.signal;return new Promise(()=>{});},
+    fetch:async()=>{requests++;return response(events);},
+  }));
+  await assert.rejects(client.run(),{code:'retry_exhausted'});
+  assert.equal(signal.aborted,true); assert.equal(requests,0);
+});

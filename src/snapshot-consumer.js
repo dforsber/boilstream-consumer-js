@@ -109,6 +109,7 @@ export class BoilStreamSnapshotConsumer {
     if (!['snapshot', 'live'].includes(o.mode)) fail('invalid_mode');
     if (!['binary', 'sse'].includes(o.format) || !positive(o.maxArrowBytes, 16 * 1024 * 1024) || o.maxArrowBytes < 16) fail('invalid_limits');
     if (o.serverTiming !== undefined && typeof o.serverTiming !== 'boolean') fail('invalid_limits');
+    if (o.getResumeCursor !== undefined && (typeof o.getResumeCursor !== 'function' || o.mode === 'live')) fail('invalid_options');
     if (!Number.isSafeInteger(o.maxRetries) || o.maxRetries < 0 || o.maxRetries > 100 ||
         !positive(o.retryMinMs, 60000) || !positive(o.retryMaxMs, 60000) || o.retryMinMs > o.retryMaxMs ||
         !positive(o.ioTimeoutMs, 300000) || !positive(o.maxEventChars, 24 * 1024 * 1024)) fail('invalid_limits');
@@ -289,6 +290,18 @@ export class BoilStreamSnapshotConsumer {
     const liveMode = o.mode === 'live';
     let retryDelay = 0;
     try {
+      if (o.getResumeCursor) {
+        // Read application durability once per attempt, never per row/batch. A
+        // queued callback may advance the in-memory cursor before a batched COMMIT.
+        const saved = await io(async () => {
+          try { return { cursor: await o.getResumeCursor({ signal, previousCursor: this.#cursor }) }; }
+          catch { return null; } // Application read failures are not transport retries.
+        }, controller, o.ioTimeoutMs);
+        if (saved === null) fail('application_failed');
+        const { cursor } = saved;
+        if (cursor !== undefined && !replayCursorValid(cursor)) fail('invalid_cursor');
+        this.#cursor = cursor;
+      }
       const token = await io(() => o.getToken({ signal, unauthorized }), controller, o.ioTimeoutMs);
       if (typeof token !== 'string' || !/^(?:[A-Fa-f0-9]{64}|[A-Fa-f0-9]{128})$/.test(token)) fail('invalid_credential');
       // A 401 refresh retries that same authority; it never probes another owner.
@@ -433,10 +446,10 @@ export class BoilStreamSnapshotConsumer {
               stage = !liveMode && initial && this.#cursor === undefined ? 'snapshot' : 'live';
             } else {
               if (JSON.stringify(table.schema.fields) !== JSON.stringify(this.#schema.fields)) fail('schema_mismatch');
-              if (kind === 'snapshot') await this.#callback('onSnapshot', table, { signal: this.#controller.signal });
+              if (kind === 'snapshot') await this.#callback('onSnapshot', table, { signal: this.#controller.signal, arrowIPC: binary ? data : undefined });
               else {
                 if (timing && (timing.cursor !== id || timing.samples.some(sample => sample.row_start + sample.rows > table.numRows))) fail('invalid_timing');
-                await this.#callback('onBatch', table, id, { signal: this.#controller.signal, serverTiming: timing?.samples });
+                await this.#callback('onBatch', table, id, { signal: this.#controller.signal, serverTiming: timing?.samples, arrowIPC: binary ? data : undefined });
                 timing = undefined;
                 this.#cursor = id;
                 this.#progress++;

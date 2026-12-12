@@ -38,6 +38,15 @@ export interface ServerTimingSample {
   pipeline_us?: [number, number, number, number, number, number, number, number, number];
 }
 
+/** Validated batch input shared with the decoded table. */
+export interface ArrowBatchContext {
+  signal: AbortSignal;
+  /** Original binary IPC view, absent for SSE. Treat as immutable. May be retained
+   * after the callback; the SDK does not reuse/mutate its buffer. Charge retained
+   * memory to application budgets. No re-encoding or additional payload copy. */
+  arrowIPC?: Uint8Array;
+}
+
 /** Experimental snapshot client; requires explicit binary v1 or SSE v2 negotiation. */
 export interface SnapshotConsumerOptions {
   mode?: 'snapshot';
@@ -51,15 +60,23 @@ export interface SnapshotConsumerOptions {
   getToken: (context: { signal: AbortSignal; unauthorized: boolean }) => string | Promise<string>;
   /** Must correspond to already committed application state, never provisional rows. */
   cursor?: ReplayCursor;
+  /** Optional application-owned durable resume point, read once before each
+   * connection attempt. Use when callbacks enqueue bounded writes before a batched
+   * local COMMIT. Return only a checkpoint whose corresponding data is committed;
+   * pending effects may be replayed and must deduplicate. No live-only cursors.
+   * Undefined requests a fresh snapshot; a failed read refuses admission. */
+  getResumeCursor?: (context: { signal: AbortSignal; previousCursor: ReplayCursor | undefined }) =>
+    ReplayCursor | undefined | Promise<ReplayCursor | undefined>;
   /** Request live arrival/publication/SSE-enqueue diagnostics; older servers may omit them. */
   serverTiming?: boolean;
   onSnapshotStart: (context: { signal: AbortSignal; governed?: boolean }) => void | Promise<void>;
-  onSnapshot: (table: Table, context: { signal: AbortSignal }) => void | Promise<void>;
+  onSnapshot: (table: Table, context: ArrowBatchContext) => void | Promise<void>;
   /** Atomically activate the staged state and persist this cursor. */
   onSnapshotComplete: (cursor: ReplayCursor, context: { signal: AbortSignal; liveIdentity?: LiveCursor; governed?: boolean }) => void | Promise<void>;
   onSnapshotDiscard: () => void | Promise<void>;
-  /** Apply effects and persist cursor together; retries can redeliver unapplied data. */
-  onBatch: (table: Table, cursor: ReplayCursor, context: { signal: AbortSignal; serverTiming?: ServerTimingSample[] }) => void | Promise<void>;
+  /** Apply effects and cursor together; retries can redeliver unapplied data.
+   * Batched persistence must use getResumeCursor to retain its durable boundary. */
+  onBatch: (table: Table, cursor: ReplayCursor, context: ArrowBatchContext & { serverTiming?: ServerTimingSample[] }) => void | Promise<void>;
   /** Invalidate on authority/protocol/application failure, not transport retry exhaustion. */
   onRefreshRequired: (details: RefreshRequired) => void | Promise<void>;
   onSchema?: (schema: Schema, cursor: ReplayCursor | undefined) => void | Promise<void>;
@@ -81,14 +98,14 @@ export interface LiveServerTimingSample {
   pipeline_us: [number, number, number, number];
 }
 export interface LiveConsumerOptions extends Omit<SnapshotConsumerOptions,
-  'mode' | 'cursor' | 'onSnapshotStart' | 'onSnapshot' | 'onSnapshotComplete' | 'onSnapshotDiscard' | 'onBatch'> {
+  'mode' | 'cursor' | 'getResumeCursor' | 'onSnapshotStart' | 'onSnapshot' | 'onSnapshotComplete' | 'onSnapshotDiscard' | 'onBatch'> {
   mode?: 'live';
   cursor?: LiveCursor;
   /** Called on every new tail before batches. No missed interval is replayed.
    * Start any desired history request independently; do not assume storage visibility. */
   onLiveStart(details: { cursor: LiveCursor; previousCursor: LiveCursor | undefined;
     historyIncluded: false; signal: AbortSignal }): void | Promise<void>;
-  onBatch(table: Table, cursor: LiveCursor, context: { signal: AbortSignal;
+  onBatch(table: Table, cursor: LiveCursor, context: ArrowBatchContext & {
     serverTiming?: LiveServerTimingSample[] }): void | Promise<void>;
 }
 export declare class BoilStreamLiveConsumer {

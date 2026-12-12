@@ -123,3 +123,43 @@ test('binary negotiation mismatch refuses data and invalidates the generation', 
   await assert.rejects(client.run(),{code:'protocol_mismatch'});
   assert.equal(client.cursor,undefined);assert.equal(refreshed,1);
 });
+
+
+test('validated binary callbacks retain original IPC for persistence without re-encoding', async () => {
+  const bytes=join(frame(1,schema),frame(2,ipc),frame(3,undefined,'r1.base'),frame(4,ipc,'r1.next'));
+  for (const size of [1, 17, bytes.length]) {
+    const retained=[]; let client;
+    function capture(t, context) {
+      assert.ok(context.arrowIPC instanceof Uint8Array);
+      assert.deepEqual(context.arrowIPC, ipc);
+      if (size === bytes.length) assert.equal(context.arrowIPC.buffer, bytes.buffer);
+      assert.deepEqual([...decodeBinaryArrowIPC(context.arrowIPC).getChild('value')], [...t.getChild('value')]);
+      retained.push(context.arrowIPC);
+    }
+    client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+      fetch:async()=>response(bytes,size),
+      onSnapshot:capture,
+      onBatch:async(t,id,context)=>{ capture(t,context); await Promise.resolve(); client.close(); },
+    }));
+    await client.run();
+    assert.equal(retained.length,2);
+    for (const raw of retained) assert.deepEqual(raw,ipc); // Payloads survive subsequent frames/close.
+    assert.equal(client.cursor,'r1.next');
+  }
+});
+
+test('persistence callback failure does not commit its cursor or deliver later payloads', async () => {
+  const bytes=join(frame(1,schema,'r1.base'),frame(4,ipc,'r1.next'),frame(4,ipc,'r1.later'));
+  let calls=0, refreshes=0, client;
+  client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+    cursor:'r1.base', fetch:async()=>response(bytes,bytes.length),
+    onBatch:async(_t,_id,context)=>{
+      assert.deepEqual(context.arrowIPC,ipc); calls++;
+      assert.equal(client.cursor,'r1.base');
+      await Promise.resolve(); throw Error('local write failed');
+    },
+    onRefreshRequired(){ refreshes++; },
+  }));
+  await assert.rejects(client.run(),{code:'application_failed'});
+  assert.equal(calls,1); assert.equal(refreshes,1); assert.equal(client.cursor,undefined);
+});
