@@ -375,8 +375,17 @@ export class BoilStreamSnapshotConsumer {
               if (this.#cursor !== undefined && (privateLive
                   ? !privateLiveCursorValid(this.#cursor)
                   : this.#cursor.slice(0, 70) !== liveIdentity)) fail('refresh_required');
+              // A quiet tail sends no schema until the first visible batch.
+              // Only an installed companion snapshot counts as recovery here.
+              let applied = false;
               await this.#callback('onLiveStart', { cursor: id, previousCursor: this.#cursor,
-                historyIncluded: false, signal: this.#controller.signal });
+                historyIncluded: false, signal: this.#controller.signal,
+                markSnapshotApplied: () => {
+                  if (!applied && !signal.aborted) {
+                    applied = true;
+                    this.#progress++;
+                  }
+                } });
               stage = 'schema';
               continue;
             }

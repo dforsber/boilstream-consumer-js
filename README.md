@@ -490,8 +490,13 @@ default. Use `mode: 'live'` in `BoilStreamSubscriptions` options to select it th
 the existing membership owner.
 
 Every connection calls `onLiveStart({ cursor, previousCursor, historyIncluded: false,
-signal })` before data. This establishes a **new tail**, not gap recovery. Request
+signal, markSnapshotApplied })` before data. This establishes a **new tail**, not gap recovery. Request
 any desired SQL/history separately; storage visibility can lag live delivery.
+When using a companion history request, call `markSnapshotApplied()` only
+after installing its reconciled snapshot for this attempt. This resets
+consecutive transport failures even when a quiet topic has yet to send
+its first live schema. It cannot advance a cursor or credit a later attempt.
+
 The last applied `l1` cursor guards the router incarnation, topic and original table.
 A changed incarnation requires refresh; an old sequence cannot suppress a different
 post-crash message. No-WAL live delivery is not a durability acknowledgement.

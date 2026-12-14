@@ -146,3 +146,40 @@ test('live-only subscriptions reject durable replay callbacks', () => {
     getResumeCursor:()=>batch,
   })),{code:'invalid_options'});
 });
+
+test('applied snapshots restore a quiet tail budget even before the first live schema', async () => {
+  for (const format of ['binary', 'sse']) {
+    let calls = 0;
+    const client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+      format, maxRetries: 1, retryMinMs: 1, retryMaxMs: 1,
+      // Production only emits a schema with the first visible live batch.
+      fetch: async () => response(events.slice(0, 1), format),
+      onLiveStart(info) {
+        if (++calls === 4) return client.close();
+        if (calls <= 2) info.markSnapshotApplied?.();
+      },
+    }));
+    // Each acknowledged rebuild earns one retry. A third, empty attempt exhausts it.
+    await assert.rejects(client.run(), { code: 'retry_exhausted' });
+    assert.equal(calls, 3);
+    assert.equal(client.cursor, undefined);
+  }
+});
+
+test('stale acknowledgements and unaided admissions cannot extend the retry budget', async () => {
+  for (const missingSchema of [false, true]) {
+    let calls = 0, previousAck;
+    const client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+      maxRetries: 1, retryMinMs: 1, retryMaxMs: 1,
+      fetch: async () => response(events.slice(0, missingSchema ? 1 : 2)),
+      onLiveStart(info) {
+        if (++calls > 3) return client.close();
+        previousAck?.();
+        previousAck = info.markSnapshotApplied;
+      },
+    }));
+    await assert.rejects(client.run(), { code: 'retry_exhausted' });
+    assert.equal(calls, 2);
+    assert.equal(client.cursor, undefined);
+  }
+});

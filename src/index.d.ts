@@ -104,7 +104,11 @@ export interface LiveConsumerOptions extends Omit<SnapshotConsumerOptions,
   /** Called on every new tail before batches. No missed interval is replayed.
    * Start any desired history request independently; do not assume storage visibility. */
   onLiveStart(details: { cursor: LiveCursor; previousCursor: LiveCursor | undefined;
-    historyIncluded: false; signal: AbortSignal }): void | Promise<void>;
+    historyIncluded: false; signal: AbortSignal;
+    /** Report a successfully installed companion snapshot for this tail attempt.
+     * Resets consecutive transport failures even on a quiet topic.
+     * Does not advance a cursor. Calls after disconnect have no effect. */
+    markSnapshotApplied?: () => void }): void | Promise<void>;
   onBatch(table: Table, cursor: LiveCursor, context: ArrowBatchContext & {
     serverTiming?: LiveServerTimingSample[] }): void | Promise<void>;
 }
