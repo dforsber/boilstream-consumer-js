@@ -225,16 +225,12 @@ export function createHttp2Fetch(options = {}) {
         stall = setTimeout(() => task.cancel(failure('reader_stalled')), limits.stallTimeoutMs);
         retire();
       } else {
-        // HTTP2's request-aborted event can make even its readable-only async
-        // iterator reject a complete response. A bounded standard stream isolates
-        // readable completion from upload cancellation; pipe preserves backpressure
-        // and retained Buffers. Original stream errors still cancel this reader.
-        // Bodyless requests already ended at HEADERS: keep live/history GETs on
-        // the direct path without another stream or buffering allowance.
-        // from() avoids toWeb's Buffer copy. The outer
-        // HWM=0 retains the admission credit until the caller consumes/cancels
-        // the body, even if HTTP/2 already received END_STREAM.
-        const readable = task.body === null ? stream : stream.pipe(new PassThrough({ highWaterMark: 16384 }));
+        // Node's duplex async iterator can report ERR_STREAM_PREMATURE_CLOSE
+        // on a clean finite GET when multiplexed END_STREAM races consumption.
+        // Isolate finite replies (including early POST refusals) from the
+        // writable half without copying buffers. Genuine resets still cancel
+        // the task. Long-lived readers keep the direct backpressured path.
+        const readable = task.longLived ? stream : stream.pipe(new PassThrough({ highWaterMark: 16384 }));
         reader = ReadableStream.from(readable).getReader();
         body = new ReadableStream({
           start(controller) { bodyController = controller; resetStall(); },

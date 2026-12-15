@@ -848,3 +848,30 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assertTransportDisposed(pool);
   });
 }
+
+if (!process.env.SSE_TEST_UNTRUSTED) {
+  test('concurrent finite owner replies survive END_STREAM before body consumption', { timeout: 10000 }, async t => {
+    const f = await fixture(t, { handle(stream, headers) {
+      stream.respond({ ':status': 200, 'content-type': 'application/json' });
+      stream.end(JSON.stringify({ endpoint: f.origin, ordinal: headers['x-ordinal'] }));
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, maxStreams: 16 });
+    t.after(() => pool.close());
+    for (let step = 0; step < 20; step++) {
+      const tasks = Array.from({ length: 16 }, async (_, i) => {
+        const ordinal = String(step * 16 + i);
+        const url = i % 2 ? '/stream/v2/owner' : '/ingest/' + token;
+        const response = await pool.fetch(f.origin + url, { headers: { 'x-ordinal': ordinal } });
+        if (i % 3) await turn();
+        assert.deepEqual(await response.json(), { endpoint: f.origin, ordinal });
+      });
+      await Promise.all(tasks);
+    }
+    await waitFor(() => pool.stats().active === 0);
+    assert.equal(f.connections, 1);
+    assert.equal(f.requests.length, 320);
+    assert.equal(pool.stats().counters.resets, 0);
+    await pool.close();
+    assertTransportDisposed(pool);
+  });
+}

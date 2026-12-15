@@ -2,7 +2,7 @@ import { liveCursorValid, liveReadyValid, privateLiveCursorValid, privateReplayC
 import { createParser } from 'eventsource-parser';
 import { decodeArrowIPC, decodeBinaryArrowIPC } from './decoder.js';
 import { BinaryFrameDecoder, BINARY_CONTENT_TYPE, BINARY_VERSION_HEADER } from './binary-frame.js';
-import { ownerRoutingPolicy, decodeOwnerRoute, responseAction, retryDelayMs } from './stream-routing.js';
+import { ownerRoutingPolicy, decodeOwnerRoute, responseAction, retryDelayMs, reconnectDelayMs } from './stream-routing.js';
 
 /** Stable, redacted errors: never include credentials, response bodies or URLs. */
 export class StreamError extends Error {
@@ -184,9 +184,9 @@ export class BoilStreamSnapshotConsumer {
         if (++failures > this.#options.maxRetries) {
           fail(unauthorized ? 'authentication_failed' : 'retry_exhausted');
         }
-        const cap = Math.min(this.#options.retryMaxMs, this.#options.retryMinMs * 2 ** Math.min(failures - 1, 16));
-        const jitter = this.#options.retryMinMs + Math.random() * (cap - this.#options.retryMinMs);
-        await delay(Math.min(this.#options.retryMaxMs, Math.max(jitter, error.delay)), this.#controller.signal);
+        const { retryMinMs, retryMaxMs } = this.#options;
+        await delay(reconnectDelayMs(retryMinMs, retryMaxMs, failures, error.delay, Math.random()),
+          this.#controller.signal);
       }
     }
     throw new Retry();

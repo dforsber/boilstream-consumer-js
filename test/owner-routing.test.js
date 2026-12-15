@@ -188,3 +188,16 @@ test('transient refresh failures stay pinned to the refusing owner until success
     `${owner}/stream/v2`, `${owner}/stream/v2`, 'https://seed.example/stream/v2/owner', `${other}/stream/v2`]);
   assert.equal(consumer.cursor, 'r1.applied');
 });
+
+test('first reconnect and server-directed retries spread within the configured budget', async () => {
+  const { reconnectDelayMs } = await import('../src/stream-routing.js');
+  const delay = (attempt, floor, fraction) => reconnectDelayMs(500, 30000, attempt, floor, fraction);
+  assert.equal(delay(1, 0, 0), 500);
+  assert.equal(delay(1, 0, 0.5), 750);
+  assert.equal(delay(1, 1000, 0), 1000);
+  assert.equal(delay(1, 1000, 0.5), 1250);
+  assert.equal(delay(2, 1000, 0.5), 1500);
+  assert.equal(delay(100, 29000, 0.5), 29500);
+  assert.equal(delay(1, 45000, 0), 30000);
+  assert.equal(reconnectDelayMs(1, 1, 8, 0, 0.99), 1);
+});

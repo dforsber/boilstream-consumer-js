@@ -56,3 +56,11 @@ export function retryDelayMs(milliseconds, secondsOrDate, nowMs) {
   const deadline = Date.parse(secondsOrDate);
   return Number.isFinite(deadline) ? Math.max(0, deadline - nowMs) : 0;
 }
+
+// Scatter even the first reconnect. A common Retry-After is a floor within
+// the caller's budget, not a deadline for all subscribers to wake together.
+export function reconnectDelayMs(min, max, failures, retryAfter, fraction) {
+  const floor = Math.min(max, Math.max(min, retryAfter));
+  const window = Math.min(max - floor, min * 2 ** Math.min(failures - 1, 16));
+  return floor + fraction * window;
+}
