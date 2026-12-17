@@ -337,7 +337,11 @@ post-crash message. No-WAL live delivery is not a durability acknowledgement.
 
 `onBatch` advances the applied cursor only after its callback succeeds. Interrupted
 or failed callbacks do not commit it. Always recover missed history separately.
-Do not pass a snapshot receipt to a live consumer.
+Do not pass a snapshot receipt to a live consumer. If a batch publishes
+after reconnect, the first raw marker can repeat the last applied marker.
+The SDK passes this overlap to the replacement view without counting it as
+retry progress. Merge it with known events by ID or confirmed coverage.
+A repeated marker cannot certify the rows that arrived before it.
 
 Live timing version 2 reports four microsecond phases: ingress to router, payload
 preparation, preparation to fanout, and fanout to HTTP event enqueue. These phases

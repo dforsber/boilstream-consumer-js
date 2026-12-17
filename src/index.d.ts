@@ -86,6 +86,8 @@ export interface LiveConsumerOptions extends Omit<SnapshotConsumerOptions,
      * Resets consecutive transport failures even on a quiet topic.
      * Does not advance a cursor. Calls after disconnect have no effect. */
     markSnapshotApplied?: () => void }): void | Promise<void>;
+  /** The first raw batch after reconnect can repeat the previous cursor.
+   * Merge overlap with the new view using event IDs or confirmed coverage. */
   onBatch(table: Table, cursor: LiveCursor, context: ArrowBatchContext & {
     serverTiming?: LiveServerTimingSample[] }): void | Promise<void>;
 }

@@ -310,6 +310,10 @@ export class BoilStreamSnapshotConsumer {
       const privateHistory = !liveMode && historyIdentity?.startsWith('g1i.') === true;
       const cursorValid = liveMode ? liveCursorValid : privateHistory ? privateReplayCursorValid : rawReplayCursorValid;
       reader = response.body.getReader();
+      // An in-flight batch may be the first publication on a replacement
+      // socket, even when its immediate delivery was the last applied marker.
+      // Keep duplicate-frame validation local to this response.
+      let deliveredHere = false;
       let stage = liveMode ? 'live-ready' : 'schema', timing, liveIdentity, privateLive = false;
       if (!liveMode) {
         this.#provisional = true;
@@ -413,7 +417,7 @@ export class BoilStreamSnapshotConsumer {
               if (id !== (liveMode ? undefined : this.#cursor)) fail('invalid_cursor');
             } else if (kind === 'snapshot') {
               if (stage !== 'snapshot' || id !== undefined) fail('invalid_snapshot');
-            } else if (stage !== 'live' || !cursorValid(id) || id === this.#cursor ||
+            } else if (stage !== 'live' || !cursorValid(id) || (id === this.#cursor && (deliveredHere || privateLive)) ||
                 (liveMode && (privateLive ? !privateLiveCursorValid(id) : id.slice(0, 70) !== liveIdentity || id[70] === '3'))) fail('invalid_batch');
             let table;
             try { table = (binary ? decodeBinaryArrowIPC : decodeArrowIPC)(data, o.arrowOptions); } catch { fail('invalid_arrow'); }
@@ -429,8 +433,10 @@ export class BoilStreamSnapshotConsumer {
                 if (timing && (timing.cursor !== id || timing.samples.some(sample => sample.row_start + sample.rows > table.numRows))) fail('invalid_timing');
                 await this.#callback('onBatch', table, id, { signal: this.#controller.signal, serverTiming: timing?.samples, arrowIPC: binary ? data : undefined });
                 timing = undefined;
+                deliveredHere = true;
+                // Repeated overlap is not forward progress for retry accounting.
+                if (id !== this.#cursor) this.#progress++;
                 this.#cursor = id;
-                this.#progress++;
               }
             }
         }

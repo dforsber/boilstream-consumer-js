@@ -45,6 +45,50 @@ test('reconnection explicitly reports missing history and preserves previous app
   await client.run();assert.equal(client.cursor,batchId);
 });
 
+test('a late publication can repeat the last raw marker on a replacement stream', async () => {
+  const nextId = batchId.slice(0, -1) + '8';
+  const start = [['live-ready',null,ready],['schema',schema]];
+  const first = ['batch',data,batchId];
+  const next = ['batch',data,nextId];
+  const delivered = [];
+  let attempts = 0;
+  const client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+    maxRetries:1, retryMinMs:1, retryMaxMs:1,
+    fetch: async (_url,init) => {
+      if (++attempts === 1) return response(bytes(...start,first),128);
+      assert.equal(init.headers['Last-Event-ID'],batchId);
+      return response(bytes(...start,first,next),128);
+    },
+    onBatch(rows,id) {
+      delivered.push([id,rows.numRows]);
+      if (id === nextId) client.close();
+    },
+  }));
+  await client.run();
+  assert.equal(attempts,2);
+  assert.deepEqual(delivered,[[batchId,3],[batchId,3],[nextId,3]]);
+  assert.equal(client.cursor,nextId);
+});
+
+test('overlap neither resets retries nor permits duplicate frames on the same connection', async () => {
+  const start = [['live-ready',null,ready],['schema',schema]];
+  const batch = ['batch',data,batchId];
+  for (const repeated of [false,true]) {
+    let attempts = 0, deliveries = 0;
+    const client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+      cursor:batchId, maxRetries:1, retryMinMs:1, retryMaxMs:1,
+      fetch: async () => {
+        if (++attempts > 2) throw Error('unbounded overlap');
+        return response(bytes(...start,batch,...(repeated ? [batch] : [])),512);
+      },
+      onBatch() { deliveries++; },
+    }));
+    await assert.rejects(client.run(),{code:repeated ? 'invalid_batch' : 'retry_exhausted'});
+    assert.equal(deliveries,repeated ? 1 : 2);
+    assert.equal(client.cursor,repeated ? undefined : batchId);
+  }
+});
+
 test('restart identity and wrong protocol require refresh before delivering rows', async () => {
   for (const [wire,version] of [
     [bytes(['live-ready',null,ready.replace('07','08')]),'3'],
