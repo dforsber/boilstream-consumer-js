@@ -7,23 +7,16 @@ Use `BoilStreamSnapshotConsumer` for a separate, finite read on `/stream/snapsho
 Both decode Arrow with Flechette. A live subscription starts at admission and
 does not replay the disconnected interval.
 
-## Install the GitHub preview
+## Use the matching SDK checkout
 
-The compatible client version is **0.2.0**. Install the annotated GitHub release
-explicitly. The older npm 0.1.0 package is incompatible with the current cursor
-protocol; it must not be used with this server.
+Use the same reviewed revision for the SDK and the example. Older releases
+with a combined subscription cannot use this server. This change is unpublished.
+Use Node.js 22.12 or later and run `npm ci` in this checkout. Applications
+can install a locally packed tarball from this revision pending release.
 
-```bash
-npm install 'github:dforsber/boilstream-consumer-js#v0.2.0'
-```
-
-Use Node.js 22.12 or later. For browsers, import the package through your bundler.
 ## Run the browser example
 
 ```bash
-git clone https://github.com/dforsber/boilstream-consumer-js.git
-cd boilstream-consumer-js
-npm ci
 npm run example:browser
 ```
 
