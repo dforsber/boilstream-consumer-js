@@ -28,16 +28,6 @@ export declare class BoilStreamConsumer {
 export declare function decodeArrowIPC(base64Data: string, options?: ExtractionOptions): Table;
 export declare function decodeBinaryArrowIPC(bytes: Uint8Array, options?: ExtractionOptions): Table;
 
-/** Opt-in live measurements on one server clock; absent for historical replay. */
-export interface ServerTimingSample {
-  row_start: number;
-  rows: number;
-  ingress_to_publication_us: number;
-  publication_to_enqueue_us: number;
-  /** Optional nine-part partition; order is documented under live server timing. */
-  pipeline_us?: [number, number, number, number, number, number, number, number, number];
-}
-
 /** Validated batch input shared with the decoded table. */
 export interface ArrowBatchContext {
   signal: AbortSignal;
@@ -47,7 +37,7 @@ export interface ArrowBatchContext {
   arrowIPC?: Uint8Array;
 }
 
-/** Experimental snapshot client; requires explicit binary v1 or SSE v2 negotiation. */
+/** Finite snapshot. Completion ends the read. Retries restart staging. */
 export interface SnapshotConsumerOptions {
   mode?: 'snapshot';
   /** Binary Arrow is the default. Select SSE explicitly for legacy servers. */
@@ -58,25 +48,11 @@ export interface SnapshotConsumerOptions {
    * the constructor's origin is also trusted. Omit to keep manual endpoint routing. */
   ownerRouting?: { allowedOrigins: readonly string[] };
   getToken: (context: { signal: AbortSignal; unauthorized: boolean }) => string | Promise<string>;
-  /** Must correspond to already committed application state, never provisional rows. */
-  cursor?: ReplayCursor;
-  /** Optional application-owned durable resume point, read once before each
-   * connection attempt. Use when callbacks enqueue bounded writes before a batched
-   * local COMMIT. Return only a checkpoint whose corresponding data is committed;
-   * pending effects may be replayed and must deduplicate. No live-only cursors.
-   * Undefined requests a fresh snapshot; a failed read refuses admission. */
-  getResumeCursor?: (context: { signal: AbortSignal; previousCursor: ReplayCursor | undefined }) =>
-    ReplayCursor | undefined | Promise<ReplayCursor | undefined>;
-  /** Request live arrival/publication/SSE-enqueue diagnostics; older servers may omit them. */
-  serverTiming?: boolean;
   onSnapshotStart: (context: { signal: AbortSignal; governed?: boolean }) => void | Promise<void>;
   onSnapshot: (table: Table, context: ArrowBatchContext) => void | Promise<void>;
   /** Atomically activate the staged state and persist this cursor. */
   onSnapshotComplete: (cursor: ReplayCursor, context: { signal: AbortSignal; liveIdentity?: LiveCursor; governed?: boolean }) => void | Promise<void>;
   onSnapshotDiscard: () => void | Promise<void>;
-  /** Apply effects and cursor together; retries can redeliver unapplied data.
-   * Batched persistence must use getResumeCursor to retain its durable boundary. */
-  onBatch: (table: Table, cursor: ReplayCursor, context: ArrowBatchContext & { serverTiming?: ServerTimingSample[] }) => void | Promise<void>;
   /** Invalidate on authority/protocol/application failure, not transport retry exhaustion. */
   onRefreshRequired: (details: RefreshRequired) => void | Promise<void>;
   onSchema?: (schema: Schema, cursor: ReplayCursor | undefined) => void | Promise<void>;
@@ -98,9 +74,10 @@ export interface LiveServerTimingSample {
   pipeline_us: [number, number, number, number];
 }
 export interface LiveConsumerOptions extends Omit<SnapshotConsumerOptions,
-  'mode' | 'cursor' | 'getResumeCursor' | 'onSnapshotStart' | 'onSnapshot' | 'onSnapshotComplete' | 'onSnapshotDiscard' | 'onBatch'> {
+  'mode' | 'onSnapshotStart' | 'onSnapshot' | 'onSnapshotComplete' | 'onSnapshotDiscard'> {
   mode?: 'live';
   cursor?: LiveCursor;
+  serverTiming?: boolean;
   /** Called on every new tail before batches. No missed interval is replayed.
    * Start any desired history request independently; do not assume storage visibility. */
   onLiveStart(details: { cursor: LiveCursor; previousCursor: LiveCursor | undefined;

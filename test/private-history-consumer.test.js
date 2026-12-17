@@ -20,7 +20,7 @@ function response(events, format = 'binary', header = ready, split = 17) {
       body instanceof Uint8Array ? Buffer.from(body).toString('base64') : body ?? '{}'}\n\n`).join(''));
   let offset = 0;
   const headers = format === 'binary' ? { ...binaryHeaders }
-    : { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '2' };
+    : { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '1' };
   if (header !== null) headers['x-boilstream-live-identity'] = header;
   return new Response(new ReadableStream({ pull(controller) {
     if (offset === wire.length) { controller.close(); return; }
@@ -34,7 +34,7 @@ test('private snapshots stage and commit opaque coverage only after successful a
   assert.equal(cut.length, 5922);
   for (const format of ['binary', 'sse']) for (const split of [1, 17, 100000]) {
     let client, starts = 0, rows = 0, completed = 0;
-    client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2', options({ format,
+    client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', options({ format,
       fetch: async () => response(events, format, ready, split),
       onSnapshotStart(info) { starts++; assert.equal(info.governed, true); },
       onSnapshot(table) { rows += table.numRows; assert.equal(client.cursor, undefined); },
@@ -50,26 +50,10 @@ test('private snapshots stage and commit opaque coverage only after successful a
   }
 });
 
-test('private history resume preserves the exact applied checkpoint and waits for batch effects', async () => {
-  let client;
-  client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2', options({ cursor: cut,
-    fetch: async (_url, init) => {
-      assert.equal(init.headers['Last-Event-ID'], cut);
-      return response([['schema', schema, cut], ['batch', data, next]]);
-    },
-    onSnapshotStart: () => assert.fail('resume started a new snapshot'),
-    async onBatch(table, cursor) {
-      assert.equal(client.cursor, cut); assert.equal(cursor, next); assert.equal(table.numRows, 2);
-      await Promise.resolve(); client.close();
-    },
-  }));
-  await client.run(); assert.equal(client.cursor, next);
-});
-
 test('private snapshot failures discard staged data and never acknowledge partial application', async () => {
   for (const failAt of ['snapshot', 'complete']) {
     let discards = 0, refreshed = 0;
-    const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2', options({
+    const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', options({
       fetch: async () => response(events),
       onSnapshot() { if (failAt === 'snapshot') throw new Error('partial'); },
       async onSnapshotComplete() { if (failAt === 'complete') throw new Error('partial'); },
@@ -86,36 +70,25 @@ test('private history refuses mixed cursor modes, invalid lengths and physical t
     [events, null], [events, `l1.${'0'.repeat(32)}.${'0'.repeat(16)}.${'0'.repeat(16)}.3.${'0'.repeat(16)}`],
     [[events[0], events[1], ['snapshot-complete', null, raw]], ready],
     [[events[0], ['snapshot', data, cut], events[2]], ready],
-    [[...events, ['timing', JSON.stringify({ version: 1, cursor: next, samples: [] })]], ready],
+    [[events[0], ['timing', JSON.stringify({ version: 1, cursor: next, samples: [] })]], ready],
   ]) {
     let applied = 0;
-    const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2', options({ serverTiming: true,
+    const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', options({ serverTiming: true,
       fetch: async () => response(wire, 'binary', header), onBatch() { applied++; },
     }));
     await assert.rejects(client.run()); assert.equal(applied, 0); assert.equal(client.cursor, undefined);
   }
   for (const cursor of [cut + '=', cut.slice(0, -1), cut + 'A', ready, cut + '\n']) {
-    assert.throws(() => new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2', options({ cursor })),
+    assert.throws(() => new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', options({ cursor })),
       { code: 'invalid_cursor' });
   }
-});
-
-test('dynamic-policy refresh refusal drops the old cursor before any history can be applied', async () => {
-  let refreshed = 0;
-  const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2', options({ cursor: cut,
-    fetch: async () => response([['refresh-required', '']]),
-    onSnapshotStart: () => assert.fail('refused resume started a view'),
-    onBatch: () => assert.fail('refused resume returned data'), onRefreshRequired() { refreshed++; },
-  }));
-  await assert.rejects(client.run(), { code: 'refresh_required' });
-  assert.equal(client.cursor, undefined); assert.equal(refreshed, 1);
 });
 
 test('snapshot acknowledgement waits for authenticated coverage and discards on refusal', async () => {
   for (const status of [200, 403]) {
     let client, checks = 0, discarded = 0, applied = 0;
     const marker = `g1l.${Buffer.alloc(37, 4).toString('base64url')}`;
-    client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2', options({
+    client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', options({
       fetch: async (url, init) => {
         if (url.endsWith('/stream/coverage')) {
           checks++;
@@ -144,73 +117,29 @@ test('snapshot acknowledgement waits for authenticated coverage and discards on 
 });
 
 
-test('batched persistence retries from the durable checkpoint rather than accepted pending rows', async () => {
-  let client, attempts=0, callbacks=0, durable=cut;
-  const resumed=[], previous=[];
-  client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
-    cursor:cut, maxRetries:2, retryMinMs:1, retryMaxMs:1,
-    getResumeCursor({signal, previousCursor}) {
-      assert.equal(signal.aborted,false); previous.push(previousCursor); return durable;
+test('finite reads reject replay and durable cursor callbacks before credentials', () => {
+  for (const extra of [{cursor: cut}, {cursor: 'r1.old'}, {getResumeCursor: () => cut}]) {
+    assert.throws(() => new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot',
+      options({...extra, getToken(){assert.fail('requested credential');}})),
+      { code: extra.cursor ? 'invalid_cursor' : 'invalid_options' });
+  }
+});
+
+test('retry restarts the entire finite snapshot and discards incomplete rows', async () => {
+  const calls = [];
+  let attempts = 0;
+  const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', options({
+    maxRetries:1, retryMinMs:1, retryMaxMs:1,
+    fetch: async (_url, init) => {
+      assert.equal(new Headers(init.headers).get('last-event-id'), null);
+      return response(++attempts === 1 ? events.slice(0,2) : events);
     },
-    fetch:async(_url,init)=>{
-      resumed.push(init.headers['Last-Event-ID']); attempts++;
-      return response([['schema',schema,durable],['batch',data, attempts===3 ? checkpoint(4) : next]]);
-    },
-    onSnapshotStart(){ assert.fail('known durable cut must not replay all history'); },
-    onBatch(_table,id) {
-      callbacks++;
-      if(callbacks===2) durable=id; // First queued batch was lost before its local COMMIT.
-      if(callbacks===3) client.close();
-    },
+    onSnapshotStart(){ calls.push('begin'); },
+    onSnapshot(){ calls.push('rows'); },
+    onSnapshotDiscard(){ calls.push('discard'); },
+    onSnapshotComplete(cursor){ assert.equal(cursor, cut); calls.push('commit'); }
   }));
   await client.run();
-  assert.deepEqual(resumed,[cut,cut,next]);
-  assert.deepEqual(previous,[cut,next,next]);
-  assert.equal(callbacks,3); assert.equal(client.cursor,checkpoint(4));
-});
-
-test('invalid durable cursors and failed checkpoint reads never open a transport', async () => {
-  for(const cursor of [null, 1, {}, ready, 'r1.'+'a'.repeat(8192)]) {
-    let requests=0;
-    const client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
-      cursor:cut, getResumeCursor:()=>cursor,
-      fetch:async()=>{requests++; return response(events);},
-    }));
-    await assert.rejects(client.run(),{code:'invalid_cursor'});
-    assert.equal(requests,0);
-  }
-  let requests=0;
-  const client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
-    cursor:cut, maxRetries:3, retryMinMs:1, retryMaxMs:1, getResumeCursor:()=>{throw Error('private database details');},
-    fetch:async()=>{requests++; return response(events);},
-  }));
-  await assert.rejects(client.run(),{code:'application_failed'});
-  assert.equal(requests,0);
-});
-
-test('closing a pending durable checkpoint read aborts it and never connects on late completion', async () => {
-  let entered, finish, suppliedSignal, requests=0;
-  const started=new Promise(resolve=>{entered=resolve;});
-  const pending=new Promise(resolve=>{finish=resolve;});
-  const client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
-    getResumeCursor:({signal})=>{suppliedSignal=signal;entered();return pending;},
-    fetch:async()=>{requests++; return response(events);},
-  }));
-  const running=client.run(); await started; client.close(); await running;
-  assert.equal(suppliedSignal.aborted,true);
-  finish(next); await Promise.resolve();
-  assert.equal(requests,0); assert.equal(client.cursor,undefined);
-});
-
-
-test('durable cursor callbacks are replay-only and remain bounded by the connection deadline', async () => {
-  for(const getResumeCursor of [1,null,'cursor'])
-    assert.throws(()=>new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({getResumeCursor})),{code:'invalid_options'});
-  let requests=0, signal;
-  const client=new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
-    ioTimeoutMs:20, getResumeCursor:context=>{signal=context.signal;return new Promise(()=>{});},
-    fetch:async()=>{requests++;return response(events);},
-  }));
-  await assert.rejects(client.run(),{code:'retry_exhausted'});
-  assert.equal(signal.aborted,true); assert.equal(requests,0);
+  assert.deepEqual(calls, ['begin','rows','discard','begin','rows','commit']);
+  assert.equal(client.cursor, cut);
 });

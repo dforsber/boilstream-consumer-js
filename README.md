@@ -2,10 +2,10 @@
 
 Real-time Arrow data streaming for browsers and Node.js via Server-Sent Events (SSE).
 
-Use `BoilStreamSnapshotConsumer` for the **SSE v2 preview**: an initial Arrow
-snapshot, live batches, and reconnects from the last application-committed opaque
-cursor. `BoilStreamConsumer` remains available for the legacy live-only endpoint.
-Both use the pinned [flechette](https://github.com/uwdata/flechette) Arrow decoder.
+Use `BoilStreamLiveConsumer` for immediate updates on `/stream/v3`.
+Use `BoilStreamSnapshotConsumer` for a separate, finite read on `/stream/snapshot`.
+Both decode Arrow with Flechette. A live subscription starts at admission and
+does not replay the disconnected interval.
 
 ## Install the GitHub preview
 
@@ -18,9 +18,6 @@ npm install 'github:dforsber/boilstream-consumer-js#v0.2.0'
 ```
 
 Use Node.js 22.12 or later. For browsers, import the package through your bundler.
-Start with the [v2 snapshot client](#experimental-snapshot-client-sse-v2) below;
-its callbacks must stage, activate and commit application state with each cursor.
-
 ## Run the browser example
 
 ```bash
@@ -30,17 +27,16 @@ npm ci
 npm run example:browser
 ```
 
-Open `http://127.0.0.1:8787`, enter your `/stream/v2` endpoint and stream token,
-and select **Fresh snapshot**. Allow that origin in the server's CORS settings;
+Open `http://127.0.0.1:8787`, enter your `/stream/v3` endpoint and stream token,
+and select **Watch live** or **Fresh snapshot**. Allow that origin in the server's CORS settings;
 allow `Authorization` and `Last-Event-ID` and expose `X-Boilstream-SSE-Version`.
 The browser must trust the server certificate. The example serves only local
 lockfile dependencies; it does not fetch a floating decoder from a CDN.
 
 The [example](examples/browser-test.html) uses the actual SDK. It stages snapshot
 rows until completion, commits rows and cursor together, preserves duplicate/NULL
-values, and invalidates state on refresh or decode/application failure. **Stop**
-retains state for **Resume retained state** on the same endpoint. Reloading loses
-both state and cursor. Its 10,000-row/one-million-JSON-character limits are demo bounds, not a production store;
+values, and invalidates state on refresh or decode/application failure. **Stop** keeps
+the displayed rows. Each new read starts an independent view. Its 10,000-row/one-million-JSON-character limits are demo bounds, not a production store;
 use bounded transactional storage such as IndexedDB for a real application.
 Tokens stay in memory and Authorization headers, never page URLs or browser storage.
 Supply a new token manually when needed; this demo does not implement your login flow.
@@ -48,7 +44,7 @@ Supply a new token manually when needed; this demo does not implement your login
 ## Legacy live-only examples
 
 These examples use `/stream/{token}` and do not supply existing snapshot rows.
-EventSource callbacks must be synchronous; use v2 for awaited application commits.
+EventSource callbacks must be synchronous; use the live client for awaited application commits.
 
 ### Node.js
 
@@ -82,7 +78,7 @@ const consumer = new BoilStreamConsumer("https://host:8443/stream/<token>", {
 });
 ```
 
-The browser demo above uses v2; these EventSource snippets are legacy only.
+The browser demo above uses Fetch; these EventSource snippets are legacy only.
 
 ## API
 
@@ -163,18 +159,15 @@ exactly-once delivery or durable application acknowledgements.
 
 Dependencies are pinned with a committed lockfile: EventSource 5.1.4,
 flechette 2.7.1 and Playwright 1.65.0 (checked 2026-11-07). Use `npm ci` for
-repeatable qualification. The v2 client directly pins eventsource-parser 4.1.3.
+repeatable qualification. The Fetch client directly pins eventsource-parser 4.1.3.
 The TLS transport tests use the actual installed EventSource and Arrow decoder,
 a temporary trusted test CA, fragmented socket delivery, reconnect IDs and
 terminal failures. They also prove an untrusted certificate is rejected. They
 do not qualify server authorization, the production proxy, or real browsers.
 
-Keep SSE for one-way browser updates. The experimental v2 client uses Fetch plus
-`eventsource-parser`, header credentials, explicit application-committed resume
-IDs, bounded parsing/retry and staged snapshot completion. Keep flechette
-unless cross-language Arrow fixtures expose unsupported types or compression.
-Bulk analytical reads belong on the binary query interfaces; base64 SSE adds
-about one third to Arrow payload size before HTTP compression.
+Both Fetch clients use header credentials and bounded retries. Prefer binary
+Arrow to avoid base64 inflation and decoding. Analytical reads belong on the
+query interface.
 
 ### Exact Arrow values
 
@@ -196,14 +189,12 @@ checking disabled: flechette 2.7.1 currently declares an untyped `getFactory`
 member. Keep that upstream typing limitation visible when upgrading the decoder.
 
 
-## Experimental snapshot client (binary Arrow or SSE)
+## Finite snapshots
 
-`BoilStreamSnapshotConsumer` uses `/stream/v2` with binary Arrow by default:
-`Accept: application/vnd.boilstream.arrow-stream`, matching response content type,
-and `x-boilstream-stream-version: 1`. Set `format: 'sse'` for older servers; that
-mode requires `text/event-stream` and `x-boilstream-sse-version: 2`. There is no
-silent format downgrade. The legacy endpoint is refused. This remains a preview;
-no npm publication or production capacity claim is included.
+`BoilStreamSnapshotConsumer` requires `/stream/snapshot`. Binary Arrow uses
+`Accept: application/vnd.boilstream.arrow-stream` and `x-boilstream-stream-version: 1`.
+For SSE, use `format: 'sse'` and expect `x-boilstream-sse-version: 1`.
+The SDK rejects a mismatched response and never silently downgrades.
 
 Binary frames carry complete Arrow IPC streams plus bounded cursor/control metadata.
 The SDK decodes IPC directly with Flechette, without base64. It parses one frame at
@@ -215,71 +206,27 @@ The default and maximum `maxArrowBytes` is 16MiB; lower it for smaller workloads
 ```js
 import { BoilStreamSnapshotConsumer } from 'boilstream-consumer';
 
-// Supply an application store with the atomic operations described below.
-export function subscribe(viewStore, getToken) {
-  return new BoilStreamSnapshotConsumer('https://api.example.com/stream/v2', {
-    getToken, // async ({ signal, unauthorized }) => currentOrRenewedToken
-    cursor: viewStore.committedCursor,
-    onSnapshotStart: ({ signal }) => viewStore.beginStaging(signal),
-    onSnapshot: (table, { signal }) => viewStore.stage(table, signal),
-    onSnapshotComplete: (cursor, { signal }) => viewStore.activateStaging(cursor, signal),
-    onSnapshotDiscard: () => viewStore.discardStaging(),
-    onBatch: (table, cursor, { signal }) => viewStore.applyAndSaveCursor(table, cursor, signal),
-    onRefreshRequired: () => viewStore.invalidate(),
-  });
-}
-// const consumer = subscribe(store, tokenProvider);
-// await consumer.run(); // resolves after close(); rejects with redacted StreamError
+const snapshot = new BoilStreamSnapshotConsumer('https://owner.example/stream/snapshot', {
+  getToken,
+  onSnapshotStart: () => store.begin(),
+  onSnapshot: table => store.stage(table),
+  onSnapshotComplete: receipt => store.commitWithReceipt(receipt),
+  onSnapshotDiscard: () => store.discard(),
+  onRefreshRequired: () => store.invalidate(),
+});
+await snapshot.run();
 ```
 
-The store must stage rows separately from the active view. `activateStaging`
-atomically replaces that view and saves its cursor; `applyAndSaveCursor` applies a
-live batch and its cursor in one transaction. Returning successfully acknowledges
-that work. If a callback throws, the client stops and invalidates the view. Keep
-application staging bounded (for example in IndexedDB) rather than accumulating
-an unlimited snapshot in browser memory. Snapshot retries discard staging and
-start from scratch. A supplied `cursor` must match already committed application
-state; persisting only the cursor can lose data. This is not an exactly-once side
-effect guarantee.
+The application supplies `store` and `getToken`. Completion ends the read.
+Interruption discards the provisional rows and starts a fresh snapshot within
+the retry budget. A receipt proves source coverage for the admitted view.
+It cannot start a subscription or serve directly as a SQL predicate.
 
-For local batched persistence, binary `onSnapshot` and `onBatch` contexts expose
-`arrowIPC`, the validated original `Uint8Array` view. Treat it as immutable and
-charge retained buffers to your queue budget. Contiguous input is shared; fragmented
-wire input still needs the decoder's existing bounded assembly. SSE leaves this
-field undefined. This avoids application re-encoding, not all transport/IPC copies.
-
-An optional `getResumeCursor({ signal, previousCursor })` supplies the application's
-durable replay checkpoint before each `/stream/v2` connection attempt. This is for
-callbacks that accept data into a bounded pending queue before a batched local
-commit. Commit data and cursor atomically; return that saved cursor here. The SDK's
-`cursor` still tracks successful callbacks, so pending data can be redelivered on
-retry. Deduplicate it in the application. Returning `undefined` starts a fresh
-snapshot; errors refuse the attempt without using an old checkpoint. The callback
-has the ordinary connection deadline/cancellation and does no per-batch work.
-Live-only `/stream/v3` cursors cannot provide this recovery and reject the option.
-
-Only one callback runs at a time. `close()` aborts network I/O, but waits for the
-active application callback to settle; it cannot forcibly cancel arbitrary app
-code. Callbacks receive an abort signal and must settle cooperatively. A successful
-in-flight commit is retained even if close was requested; later queued events are
-suppressed. Observe the `run()` promise and its `StreamError.code`.
-
-When transport retries run out, `run()` rejects with `retry_exhausted` and retains
-the last fully applied cursor. It does not call `onRefreshRequired`: keep the
-matching committed view and create a new consumer with that cursor when retrying.
-Incomplete snapshot staging is discarded; without a completed snapshot there is
-no reusable cursor. Authentication failures, server `refresh-required`, malformed
-data and application callback failures still invalidate the generation. Retry
-exhaustion alone is not evidence that the server has lost replay history.
-
-Tokens travel only in Authorization headers. The provider is called for each
-connection and receives `unauthorized: true` for one renewal attempt after 401.
-Keep renewed tokens in the provider's own session state. Two consecutive 401
-responses stop the client. TLS verification remains enabled; redirects are refused,
-credentials/cookies are omitted, and endpoint queries/userinfo are rejected.
-For cross-origin deployments allow Authorization and Last-Event-ID in preflight
-and expose `x-boilstream-stream-version` (binary) or `x-boilstream-sse-version`
-(SSE) on responses, including CORS on error responses.
+For concurrent updates, subscribe first and start the read when the owner
+signals `onLiveStart`. Preserve bounded live updates while reading. Store the
+new view and its coverage together. An event committed late can arrive out of
+order. Use stable event identities to merge overlap. Neither timestamps nor
+the largest batch sequence prove that all earlier events are present.
 
 Defaults: eight consecutive retries without committed progress, jittered backoff
 from 500ms to 30s, 30s per token/network read, 16MiB IPC payload, and one binary frame decoded
@@ -287,130 +234,24 @@ before each application callback. SSE compatibility permits 24MiB partial event
 text and 256 queued events per bounded parser feed. Retry
 hints are capped. Successful application commits reset the retry budget. Protocol,
 decode and permanent HTTP failures invalidate state instead of reconnecting.
-Legacy and v2 accept complete modern Arrow IPC streams; malformed base64, missing
+Both formats require complete modern Arrow IPC streams; malformed base64, missing
 stream framing, oversized payloads or absent schema fail closed. This does not
 claim exhaustive validation of hostile FlatBuffers internals or every Arrow type.
 
-Local verification uses independent Apache Arrow JS encoding, actual TLS Fetch and
-EventSource transports, and the actual SDK in Chromium/Firefox/WebKit with CORS,
-credential renewal and partial snapshot restart. The public type fixture includes
-both clients. The actual native-server gate below also passed. Deployed proxy/TLS,
-cluster resilience and sustained load remain separate production gates. Governed
-streaming RLS/CLS is future work; current streams refuse governed sources.
+Run `npm run test:unit`, `npm run test:types`, `npm run test:integration`
+and `npm run test:example` for local checks. The browser examples use
+Chromium, Firefox and WebKit. Local fixtures do not qualify a deployed cluster.
 
-### Combined browser/server qualification
-
-From the server's `ingestion-agent` directory, with the normal native build paths
-selected, run:
-
-```sh
-make MAKE_DIRENV=0 test-sse-browser SSE_SDK_DIR=/absolute/path/to/boilstream-consumer-js
-```
-
-Install this SDK's locked dependencies and all three Playwright browsers first.
-The target fails when prerequisites are missing. It runs Chromium, Firefox and
-WebKit against a real native BoilStream fixture, with snapshot interruption,
-revoked-token renewal, exact large integers/nulls/duplicates, live application
-commits, callback failure and replay from the previous committed cursor.
-
-The six fault-injection cases retain the loopback HTTP proxy, which verifies the
-real server's TLS certificate and speaks HTTP/2. Three additional `direct_*` cases
-connect browsers straight to the HTTPS server. Server-side test observations
-require every stream request to use H2 and report the observed TCP count. These
-cases retain real authorization, Arrow snapshots, live commits and exact replay.
-The direct trust harness currently targets Linux: install NSS `certutil`, OpenSSL,
-a C compiler, `pkg-config` and GIO development files alongside Playwright's browser
-runtime dependencies. `SSE_TEST_CERTUTIL` may name an explicit `certutil` executable.
-Chromium temporarily trusts only the exact fixture peer in the current user's NSS
-database; Firefox uses a private profile and WebKit a process-local GIO trust store.
-Cleanup removes fixture trust. Certificate/hostname checks remain enabled.
-
-`npm run test:browser:h2` separately runs six direct TLS/H2 SDK cases in all three
-engines: trusted/untrusted TLS, three overlapping topics across two owners, mixed
-Arrow POSTs, independent cancellation and exact cursor recovery after stale-owner
-refusal. It records initial/cumulative sockets and mixed SSE/POST reuse. The owner
-and Arrow wire are fixtures; the server target above supplies real storage and
-authorization coverage. These are local integration gates; deployed edge, cold
-cluster migration and sustained load remain separate qualifications.
-
-On 2026-11-08, all six snapshot/recovery cases passed on macOS in Chromium,
-Firefox and WebKit against the merged native baseline. The previously failing
-Quack replay cases also passed. Server main `389f80212` contains this qualified
-preview; SDK runtime `7aba755` is the matching client. Each engine checks snapshot
-restart/renewal, live commit, failed application processing and exact replay.
-These results qualify the local preview, not production GA.
-
-The same server target also runs recovery scenarios. To select only those cases:
-
-```sh
-make MAKE_DIRENV=0 test-sse-browser-recovery SSE_SDK_DIR=/absolute/path/to/boilstream-consumer-js
-```
-
-They verify exact replay after a lost connection, a finite retry budget across
-schema-only reconnects, deadlines when a proxy withholds the response body, and
-idle cancellation with server registration cleanup. On macOS, all three engines
-passed these cases and the original three snapshot scenarios. A temporary
-extra-retry mutation failed the real Chromium test and was restored. These are
-bounded failure tests, not sustained-load or cluster-failover qualification.
-
-### Example validation
-
-`npm run test:example` drives the shipped demo in Chromium, Firefox and WebKit
-against independent Apache Arrow JS fixtures. It checks private snapshot staging,
-exact duplicate/NULL rows, paired cursor commits, stop/resume, refresh, malformed
-Arrow refusal and absence of credentials in URLs/storage. It serves the real SDK
-and the installed dependencies, not a mock consumer.
-
-`npm run test:browser` is an optional live-server smoke of this same v2 demo via
-a loopback proxy with verified server TLS. Set `SERVER_URL`, matching `STREAM_TOKEN`
-and `INGEST_TOKEN` for a quiet fixture topic, and `NODE_EXTRA_CA_CERTS` for a private
-CA. It writes three fixture rows. `npm test` remains a legacy EventSource smoke;
-neither command replaces `make test-sse-browser` in the server repository.
-
-### Optional live server timing
-
-Set `serverTiming: true` on `BoilStreamSnapshotConsumer` to request
-`X-BoilStream-Timing: 1`. A timing-enabled producer must also set that header on
-its HTTP Arrow ingestion request. The `onBatch(table, cursor, context)` callback
-then receives optional `context.serverTiming` samples, each containing
-`row_start`, `rows`, `ingress_to_publication_us`, and `publication_to_enqueue_us`.
-Row offsets index the decoded batch, including gaps for untimed producer groups.
-Durations use one owning server's monotonic clock: HTTP arrival to committed
-publication, then to output-slot admission just before private framing/enqueue.
-They exclude subsequent socket/network
-and browser time. They are diagnostic measurements, not authority or durable data.
-
-New servers may also include `pipeline_us`: nine durations for ingress→router,
-persistence sink queue, writer admission/decode/queue, scope queue, publication
-planning, planned→local commit, publication confirmation, completion observation,
-and fanout→enqueue. The first seven partition ingress→publication; the last two
-partition publication→enqueue. The SDK rejects incomplete or overlapping
-partitions (allowing integer microsecond rounding). This optional field is absent
-when the server cannot provide a complete timeline; absence never means zero time.
-
-Binary responses carry timing as kind7 JSON. SSE responses use `event: timing`
-with **no SSE id**. Both place diagnostics immediately
-preceding its live `batch` in the same server queue item. Its JSON is
-`{"version":1,"cursor":"r1.…","samples":[…]}`. The SDK validates the matching cursor,
-nonoverlapping row ranges, safe nonnegative integer durations, at most 64 samples
-and at most 24 KiB of JSON. It never advances a cursor for a diagnostic event.
-Pending diagnostics are discarded on reconnect; batch application must finish
-before its cursor commits. Malformed diagnostics fail closed.
-
-Without opt-in the server sends the unchanged v2 stream. Older servers, historical
-replay, untimed producers and batches exceeding diagnostic limits omit timing;
-`context.serverTiming` is then undefined. No additional polling is performed.
-
-### Direct owner discovery (snapshot v2)
+### Direct owner discovery
 
 Set `ownerRouting: { allowedOrigins: ['https://owner-a.example', 'https://owner-b.example'] }`
-on `BoilStreamSnapshotConsumer` to discover before each connection attempt. The
-constructor URL identifies the trusted discovery seed (`/stream/v2/owner`); its
+on either Fetch client to discover before each connection attempt. The
+constructor URL identifies the trusted discovery seed (`/stream/owner`); its
 origin is automatically trusted. Additional entries must be explicit HTTPS origins
 from deployment configuration. Omit the option for manually addressed streams.
 
 Discovery and streaming use the same attempt credential and retry budget, omit
-cookies, reject redirects, and share the supplied `fetch`. A 421 rediscoveres without
+cookies, reject redirects, and share the supplied `fetch`. A 421 rediscovers without
 invalidating the applied cursor. A 401 permits one credential refresh at the same
 endpoint; 403 stops. Discovery bodies are limited to 4 KiB and one I/O deadline.
 Cancellation disposes response bodies, including fetch responses that arrive late.
@@ -502,9 +343,8 @@ A changed incarnation requires refresh; an old sequence cannot suppress a differ
 post-crash message. No-WAL live delivery is not a durability acknowledgement.
 
 `onBatch` advances the applied cursor only after its callback succeeds. Interrupted
-or failed callbacks do not commit it. The existing snapshot consumer stays on
-`/stream/v2` with its original `r1` replay semantics. Do not mix the two cursor types
-or assume that reconnecting a live consumer replays the disconnected interval.
+or failed callbacks do not commit it. Always recover missed history separately.
+Do not pass a snapshot receipt to a live consumer.
 
 Live timing version 2 reports four microsecond phases: ingress to router, payload
 preparation, preparation to fanout, and fanout to HTTP event enqueue. These phases
@@ -519,18 +359,17 @@ ciphertext equality across connections cannot prove identity or coverage. These
 streams never accept physical server timing. Failed application callbacks still
 invalidate the cursor, and reconnects still require a separate history read.
 
-Governed v2 snapshots use opaque `g1r.` checkpoints. Both snapshot lifecycle
+Governed snapshots use opaque `g1r.` checkpoints. Both snapshot lifecycle
 callbacks receive `context.governed === true`; stage a fresh view and replace it
-atomically only after snapshot completion. Resume sends the exact applied
-checkpoint. A time-dependent policy may require a fresh snapshot; the existing
+atomically only after snapshot completion. A time-dependent policy may require a fresh snapshot; the existing
 `refresh_required` path clears the obsolete cursor before another view starts.
 The SDK rejects mixed raw/private cursors and physical timing in this mode.
 
 For private history, call `await consumer.compareCoverage(snapshotCursor, liveMarkers)`
 inside `onSnapshotComplete`, before activating the staged view. It sends one finite
 POST to the authenticated owner's `/stream/coverage` API and returns an ordered
-boolean for each marker, preserving duplicates. It accepts at most2048 private live
-markers, bounds the JSON response to32KiB, and uses the consumer's authentication,
+boolean for each marker, preserving duplicates. It accepts at most 2048 private live
+markers, bounds the JSON response to 32 KiB, and uses the consumer's authentication,
 trusted-owner discovery, retry limits, cancellation and deadline. It does not change
 the stream acknowledgement. A failed comparison returns no partial answer; leave
 staging uncommitted. The local helper below deliberately refuses private markers.
@@ -541,7 +380,7 @@ omitted row must replace old snapshot state; coverage does not prove equal paylo
 A foreign authority/runtime marker requires a fresh view, not a local guess that
 it is uncovered. Atomic application reconciliation remains the application's job.
 
-To reconcile a separate v2 snapshot with live batches, use
+To reconcile a separate finite snapshot with live batches, use
 `createLiveHistoryCoverage(snapshotCursor, context.liveIdentity)` inside
 `onSnapshotComplete`. It returns `covers(liveBatchCursor)`: replace covered whole
 batches with the completed snapshot and retain uncovered live batches. The helper

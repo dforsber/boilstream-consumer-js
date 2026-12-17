@@ -9,6 +9,10 @@ import { once } from 'node:events';
 import { setImmediate as turn } from 'node:timers/promises';
 import { createHttp2Fetch } from 'boilstream-consumer/native';
 
+const liveHeaders = { ...binaryHeaders, 'x-boilstream-stream-version': '3' };
+const identity = 'l1.' + '07'.repeat(16) + '.' + '1'.repeat(16) + '.' + '2'.repeat(16) + '.';
+const ready = identity + '3.' + '0'.repeat(16);
+const marker = n => identity + '0.' + String(n).padStart(16, '0');
 const token = 'a'.repeat(64);
 async function fixture(t, options = {}) {
   const cert = readFileSync(process.env.SSE_TEST_CERT);
@@ -24,8 +28,8 @@ async function fixture(t, options = {}) {
   server.on('stream', (stream, headers) => {
     streams.push(stream); requests.push(headers); stream.on('error', () => {});
     if (handle) { handle(stream, headers, requests.length); return; }
-    stream.respond({ ':status': 200, 'content-type': headers[':path'] === '/stream/v2' ? 'text/event-stream' : 'application/json' });
-    if (headers[':path'] === '/stream/v2') stream.write('data: ready\n\n');
+    stream.respond({ ':status': 200, 'content-type': headers[':path'] === '/stream/v3' ? 'text/event-stream' : 'application/json' });
+    if (headers[':path'] === '/stream/v3') stream.write('data: ready\n\n');
     else { stream.resume(); stream.on('end', () => stream.end('{}')); }
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -38,7 +42,7 @@ if (process.env.SSE_TEST_UNTRUSTED) {
   test('native H2 requires verified TLS before sending any credential', { timeout: 5000 }, async t => {
     const f = await fixture(t);
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin] }); t.after(() => pool.close());
-    await assert.rejects(pool.fetch(`${f.origin}/stream/v2`, { headers: { authorization: `Bearer ${token}` } }));
+    await assert.rejects(pool.fetch(`${f.origin}/stream/v3`, { headers: { authorization: `Bearer ${token}` } }));
     assert.equal(f.requests.length, 0);
   });
 } else {
@@ -46,7 +50,7 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     const f = await fixture(t);
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, maxStreams: 6 }); t.after(() => pool.close());
     const options = { headers: { authorization: `Bearer ${token}`, accept: 'text/event-stream' } };
-    const responses = await Promise.all(Array.from({ length: 5 }, () => pool.fetch(`${f.origin}/stream/v2`, options)));
+    const responses = await Promise.all(Array.from({ length: 5 }, () => pool.fetch(`${f.origin}/stream/v3`, options)));
     const readers = responses.map(response => response.body.getReader());
     for (const reader of readers) assert.match(new TextDecoder().decode((await reader.read()).value), /ready/);
     const written = await pool.fetch(`${f.origin}/ingest/${token}`, { method: 'POST', body: new Uint8Array([1, 2, 3]) });
@@ -146,7 +150,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     const f = await fixture(t, { settings: { maxConcurrentStreams: 0 } });
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, requestTimeoutMs: 2000 }); t.after(() => pool.close());
     const connected = once(f.server, 'session');
-    const pending = pool.fetch(`${f.origin}/stream/v2/owner`);
+    const pending = pool.fetch(`${f.origin}/stream/owner`);
     assert.equal(pool.stats().connecting, 1);
     const [session] = await connected;
     await settings(session, { maxConcurrentStreams: 0 });
@@ -154,8 +158,8 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     await settings(session, { maxConcurrentStreams: 1 });
     assert.equal(await (await pending).text(), '{}');
     const controller = new AbortController();
-    const refused = assert.rejects(pool.fetch(`${f.origin}/stream/v2`, { ...streamOptions, signal: controller.signal }), { name: 'AbortError' });
-    assert.equal(await (await pool.fetch(`${f.origin}/stream/v2/owner`)).text(), '{}');
+    const refused = assert.rejects(pool.fetch(`${f.origin}/stream/v3`, { ...streamOptions, signal: controller.signal }), { name: 'AbortError' });
+    assert.equal(await (await pool.fetch(`${f.origin}/stream/owner`)).text(), '{}');
     controller.abort(); await refused;
     assert.equal(f.requests.length, 2);
     assert.equal(f.connections, 1);
@@ -164,11 +168,11 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
   test('SETTINGS reduction waits for existing streams to retire without opening extra sessions', { timeout: 5000 }, async t => {
     const f = await fixture(t, { settings: { maxConcurrentStreams: 3 } });
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());
-    const readers = (await Promise.all([0, 1].map(() => pool.fetch(`${f.origin}/stream/v2`, streamOptions))))
+    const readers = (await Promise.all([0, 1].map(() => pool.fetch(`${f.origin}/stream/v3`, streamOptions))))
       .map(response => response.body.getReader());
     for (const reader of readers) await reader.read();
     await settings([...f.sessions][0], { maxConcurrentStreams: 1 });
-    const pending = pool.fetch(`${f.origin}/stream/v2/owner`);
+    const pending = pool.fetch(`${f.origin}/stream/owner`);
     assert.equal(pool.stats().pending, 1);
     await readers[0].cancel(); await waitFor(() => pool.stats().active === 1);
     assert.equal(pool.stats().pending, 1);
@@ -180,14 +184,14 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
   test('GOAWAY drains admitted siblings while one replacement accepts new requests', { timeout: 5000 }, async t => {
     const f = await fixture(t);
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());
-    const responses = await Promise.all([0, 1].map(() => pool.fetch(`${f.origin}/stream/v2`, streamOptions)));
+    const responses = await Promise.all([0, 1].map(() => pool.fetch(`${f.origin}/stream/v3`, streamOptions)));
     const readers = responses.map(response => response.body.getReader());
     for (const reader of readers) await reader.read();
     const first = [...f.sessions][0];
     first.goaway(constants.NGHTTP2_NO_ERROR, f.streams[1].id);
     f.streams[0].write('data: after-goaway\n\n');
     assert.match(text((await readers[0].read()).value), /after-goaway/);
-    assert.equal(await (await pool.fetch(`${f.origin}/stream/v2/owner`)).text(), '{}');
+    assert.equal(await (await pool.fetch(`${f.origin}/stream/owner`)).text(), '{}');
     assert.equal(f.connections, 2); assert.equal(pool.stats().sessions, 2);
     assert.equal(pool.stats().accepting, 1);
     assert.equal(pool.stats().draining, 1);
@@ -198,7 +202,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     await waitFor(() => pool.stats().sessions === 1);
     assert.equal(pool.stats().draining, 0);
     assert.equal(pool.stats().counters.sessionsClosed, 1);
-    assert.equal(await (await pool.fetch(`${f.origin}/stream/v2/owner`)).text(), '{}');
+    assert.equal(await (await pool.fetch(`${f.origin}/stream/owner`)).text(), '{}');
     assert.equal(f.connections, 2);
   });
 
@@ -211,8 +215,8 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     } });
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, maxStreams: 3, stallTimeoutMs: 200 });
     t.after(() => pool.close());
-    const stale = await pool.fetch(`${f.origin}/stream/v2`, streamOptions);
-    const healthy = (await pool.fetch(`${f.origin}/stream/v2`, streamOptions)).body.getReader();
+    const stale = await pool.fetch(`${f.origin}/stream/v3`, streamOptions);
+    const healthy = (await pool.fetch(`${f.origin}/stream/v3`, streamOptions)).body.getReader();
     assert.equal(pool.stats().active, 2);
     while (pool.stats().active === 2) assert.match(text((await healthy.read()).value), /heartbeat/);
     await assert.rejects(stale.text(), { code: 'reader_stalled' });
@@ -394,13 +398,13 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
   test('origin eviction is limited to idle sessions and never evicts an admitted stream', { timeout: 5000 }, async t => {
     const a = await fixture(t), b = await fixture(t);
     const pool = createHttp2Fetch({ allowedOrigins: [a.origin, b.origin], ca: a.cert, maxOrigins: 1 }); t.after(() => pool.close());
-    const reader = (await pool.fetch(`${a.origin}/stream/v2`, streamOptions)).body.getReader();
+    const reader = (await pool.fetch(`${a.origin}/stream/v3`, streamOptions)).body.getReader();
     await reader.read();
-    await assert.rejects(pool.fetch(`${b.origin}/stream/v2/owner`), { code: 'origin_limit' });
+    await assert.rejects(pool.fetch(`${b.origin}/stream/owner`), { code: 'origin_limit' });
     assert.equal(pool.stats().counters.refusals, 1);
     assert.equal(b.connections, 0);
     await reader.cancel(); await waitFor(() => pool.stats().active === 0);
-    assert.equal(await (await pool.fetch(`${b.origin}/stream/v2/owner`)).text(), '{}');
+    assert.equal(await (await pool.fetch(`${b.origin}/stream/owner`)).text(), '{}');
     assert.equal(pool.stats().origins, 1);
     assert.equal(b.connections, 1);
   });
@@ -411,15 +415,15 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     t.after(() => pool.close());
     await assert.rejects(pool.fetch(`${f.origin}/ingest/${token}`, { method: 'POST', body: 'x'.repeat(17) }), { code: 'queue_full' });
     assert.equal(f.connections, 0);
-    const first = assert.rejects(pool.fetch(`${f.origin}/stream/v2/owner`), { code: 'request_timeout' });
-    await assert.rejects(pool.fetch(`${f.origin}/stream/v2/owner`), { code: 'queue_full' });
+    const first = assert.rejects(pool.fetch(`${f.origin}/stream/owner`), { code: 'request_timeout' });
+    await assert.rejects(pool.fetch(`${f.origin}/stream/owner`), { code: 'queue_full' });
     await first; assert.equal(f.requests.length, 0);
-    const second = assert.rejects(pool.fetch(`${f.origin}/stream/v2/owner`), { code: 'pool_closed' });
+    const second = assert.rejects(pool.fetch(`${f.origin}/stream/owner`), { code: 'pool_closed' });
     await pool.close(); await second;
     assertTransportDisposed(pool);
     assert.equal(pool.stats().counters.refusals, 2);
     assert.equal(pool.stats().counters.streamsCreated, 0);
-    await assert.rejects(pool.fetch(`${f.origin}/stream/v2/owner`), { code: 'pool_closed' });
+    await assert.rejects(pool.fetch(`${f.origin}/stream/owner`), { code: 'pool_closed' });
   });
 }
 
@@ -427,14 +431,14 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
   test('repeated GOAWAY bounds draining overlap and waits before opening a third connection', { timeout: 5000 }, async t => {
     const f = await fixture(t);
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());
-    const old = (await pool.fetch(`${f.origin}/stream/v2`, streamOptions)).body.getReader(); await old.read();
+    const old = (await pool.fetch(`${f.origin}/stream/v3`, streamOptions)).body.getReader(); await old.read();
     const one = [...f.sessions][0]; one.goaway(constants.NGHTTP2_NO_ERROR, f.streams[0].id);
     f.streams[0].write('data: draining\n\n'); await old.read();
-    const current = (await pool.fetch(`${f.origin}/stream/v2`, streamOptions)).body.getReader(); await current.read();
+    const current = (await pool.fetch(`${f.origin}/stream/v3`, streamOptions)).body.getReader(); await current.read();
     const two = [...f.sessions].find(session => session !== one);
     two.goaway(constants.NGHTTP2_NO_ERROR, f.streams[1].id);
     f.streams[1].write('data: draining\n\n'); await current.read();
-    const pending = pool.fetch(`${f.origin}/stream/v2/owner`);
+    const pending = pool.fetch(`${f.origin}/stream/owner`);
     assert.equal(pool.stats().pending, 1); assert.equal(pool.stats().sessions, 2);
     await old.cancel();
     assert.equal(await (await pending).text(), '{}');
@@ -452,7 +456,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       else stream.write('data: ready\n\n');
     } });
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());
-    const sibling = (await pool.fetch(`${f.origin}/stream/v2`, streamOptions)).body.getReader(); await sibling.read();
+    const sibling = (await pool.fetch(`${f.origin}/stream/v3`, streamOptions)).body.getReader(); await sibling.read();
     const controller = new AbortController();
     const body = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(32768)); }, cancel() { sourceCancelled++; } });
     const response = await pool.fetch(`${f.origin}/ingest/${token}`, { method: 'POST', body, signal: controller.signal, duplex: 'half' });
@@ -468,13 +472,13 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     const port = f.server.address().port;
     await new Promise(resolve => f.server.close(resolve));
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());
-    await assert.rejects(pool.fetch(`${f.origin}/stream/v2/owner`), { code: 'connection_failed' });
+    await assert.rejects(pool.fetch(`${f.origin}/stream/owner`), { code: 'connection_failed' });
     await waitFor(() => pool.stats().sessions === 0);
     assert.equal(pool.stats().counters.connectionErrors, 1);
     assert.equal(pool.stats().counters.sessionsCreated, 1);
     assert.equal(pool.stats().counters.sessionsClosed, 1);
     f.server.listen(port, '127.0.0.1'); await once(f.server, 'listening');
-    assert.equal(await (await pool.fetch(`${f.origin}/stream/v2/owner`)).text(), '{}');
+    assert.equal(await (await pool.fetch(`${f.origin}/stream/owner`)).text(), '{}');
     assert.equal(f.connections, 1);
   });
 
@@ -499,39 +503,39 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     for (const init of [{ credentials: 'include' }, { redirect: 'follow' }, { headers: { cookie: token } },
       { method: 'HEAD' }, { headers: { host: 'other.example' } }, { headers: { 'accept-encoding': 'gzip' } },
       { method: 'POST', body: {} }, { method: 7 }, null]) {
-      await assert.rejects(pool.fetch(`${f.origin}/stream/v2/owner`, init));
+      await assert.rejects(pool.fetch(`${f.origin}/stream/owner`, init));
     }
-    await assert.rejects(pool.fetch('https://untrusted.example/stream/v2'));
+    await assert.rejects(pool.fetch('https://untrusted.example/stream/v3'));
     assert.equal(f.connections, 0);
   });
 }
 
 if (!process.env.SSE_TEST_UNTRUSTED) {
-  for (const format of ['binary', 'sse']) test(`${format}: the subscription manager, actual snapshot SDK and two ingesters share one H2 connection with exact rows`, { timeout: 5000 }, async t => {
-    const { BoilStreamSnapshotConsumer, BoilStreamSubscriptions } = await import('boilstream-consumer');
+  for (const format of ['binary', 'sse']) test(`${format}: the subscription manager, actual live SDK and two ingesters share one H2 connection with exact rows`, { timeout: 5000 }, async t => {
+    const { BoilStreamLiveConsumer, BoilStreamSubscriptions } = await import('boilstream-consumer');
     const { tableFromArrays, tableToIPC, tableFromIPC } = await import('apache-arrow');
     const tokens = [token, 'b'.repeat(64)], live = new Map(), applied = [[], []], admitted = [];
-    let discards = 0, refreshes = 0, runError;
+    let starts = 0, refreshes = 0, runError;
     const encode = rows => Buffer.from(tableToIPC(tableFromArrays({ value: new Float64Array(rows) }), 'stream')).toString('base64');
     const schema = Buffer.from(tableToIPC(tableFromArrays({ value: new Float64Array([0]) }).slice(0, 0), 'stream')).toString('base64');
     const frame = format === 'binary' ? binaryEvent : (kind, data, cursor) => `event: ${kind}\n${cursor ? `id: ${cursor}\n` : ''}data: ${data}\n\n`;
     const f = await fixture(t, { handle(stream, headers) {
-      if (headers[':path'] === '/stream/v2/owner') {
+      if (headers[':path'] === '/stream/owner') {
         stream.respond({ ':status': 200, 'content-type': 'application/json' });
         stream.end(JSON.stringify({ protocol: 'boilstream-http-stream-route-v1', endpoint: f.origin }));
-      } else if (headers[':path'] === '/stream/v2') {
+      } else if (headers[':path'] === '/stream/v3') {
         const identity = headers.authorization.slice('Bearer '.length), index = tokens.indexOf(identity);
         assert.equal(headers.accept, format === 'binary' ? binaryHeaders['content-type'] : 'text/event-stream');
-        stream.respond({ ':status': 200, ...(format === 'binary' ? binaryHeaders : { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '2' }) });
+        stream.respond({ ':status': 200, ...(format === 'binary' ? liveHeaders : { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '3' }) });
         live.set(identity, stream);
-        for (const part of [frame('schema', schema), frame('snapshot', encode([index])), frame('snapshot-complete', '{}', `r1.base${index}`)]) stream.write(part);
+        for (const part of [frame('live-ready', '{}', ready), frame('schema', schema), frame('batch', encode([index]), marker(1))]) stream.write(part);
       } else {
         const identity = headers[':path'].slice('/ingest/'.length), chunks = [];
         stream.on('data', chunk => chunks.push(chunk));
         stream.on('end', () => {
           const bytes = Buffer.concat(chunks), rows = tableFromIPC(bytes).getChild('value').toArray();
           admitted.push(...rows);
-          live.get(identity).write(frame('batch', bytes.toString('base64'), `r1.live${tokens.indexOf(identity)}`));
+          live.get(identity).write(frame('batch', bytes.toString('base64'), marker(2)));
           stream.respond({ ':status': 200, 'content-type': 'application/json' });
           stream.end(JSON.stringify({ rows: rows.length }));
         });
@@ -543,17 +547,16 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       maxSubscriptions:2,
       subscription(topic) {
         const index=Number(topic);
-        return {url:`${f.origin}/stream/v2`,options:{
+        return {url:`${f.origin}/stream/v3`,options:{
           format, fetch:pool.fetch, ownerRouting:{allowedOrigins:[]}, getToken:()=>tokens[index],
-          onSnapshotStart() {}, onSnapshot:table=>applied[index].push(...table.getChild('value')),
-          onSnapshotComplete() {}, onSnapshotDiscard() {discards++;}, onRefreshRequired() {refreshes++;},
+          mode:"live", onLiveStart() { starts++; }, onRefreshRequired() {refreshes++;},
           onBatch:table=>{
             applied[index].push(...table.getChild('value'));
             manager.set({principal:'fixture',generation:1,topics:topics.filter(topic=>applied[Number(topic)].length<2)});
           }, retryMinMs:1,retryMaxMs:1,maxRetries:0,
         }};
       },
-      createConsumer(url,options) {const consumer=new BoilStreamSnapshotConsumer(url,options);consumers.push(consumer);return consumer;},
+      createConsumer(url,options) {const consumer=new BoilStreamLiveConsumer(url,options);consumers.push(consumer);return consumer;},
       onError(_topic,error) {runError=error;},
     });
     t.after(()=>manager.close());
@@ -568,11 +571,11 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     }));
     await waitFor(()=>{if(runError)throw runError;return applied.every(rows=>rows.length===2);});
     await manager.close();
-    assert.equal(discards, 0); assert.equal(refreshes, 0);
+    assert.equal(starts, 2); assert.equal(refreshes, 0);
     assert.deepEqual(applied, [[0, 10], [1, 11]]);
     assert.deepEqual(admitted.sort(), [10, 11]);
     assert.deepEqual(acknowledgements, [{ rows: 1 }, { rows: 1 }]);
-    assert.deepEqual(consumers.map(consumer => consumer.cursor), ['r1.live0', 'r1.live1']);
+    assert.deepEqual(consumers.map(consumer => consumer.cursor), [marker(2), marker(2)]);
     assert.equal(f.connections, 1);
     await pool.close();
     assertTransportDisposed(pool);
@@ -591,7 +594,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     const origin = `https://127.0.0.1:${server.address().port}`;
     const pool = createHttp2Fetch({ allowedOrigins: [origin], ca: cert });
     t.after(async () => { await pool.close(); await new Promise(resolve => server.close(resolve)); });
-    await assert.rejects(pool.fetch(`${origin}/stream/v2`, streamOptions));
+    await assert.rejects(pool.fetch(`${origin}/stream/snapshot`, streamOptions));
     assert.equal(requests.length, 0);
   });
 }
@@ -634,7 +637,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     const pool = createHttp2Fetch({ allowedOrigins: [origin], ca: cert, stallTimeoutMs: 100 });
     t.after(async () => { await pool.close(); for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); });
     for (const status of [204, 205]) {
-      const response = await pool.fetch(`${origin}/stream/v2/owner`);
+      const response = await pool.fetch(`${origin}/stream/owner`);
       assert.equal(response.status, status); assert.equal(response.body, null);
     }
     assert.equal(pool.stats().active, 2);
@@ -644,22 +647,35 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
 }
 
 if (!process.env.SSE_TEST_UNTRUSTED) {
-  test('owned product snapshot probe uses actual SDK replay and rejects mismatched rows', { timeout: 10000 }, async t => {
+  test('owner probe separates finite snapshots from live admission before dispatch', { timeout: 10000 }, async t => {
     const { spawn } = await import('node:child_process');
     const { tableFromArrays, tableToIPC } = await import('apache-arrow');
     const table = tableFromArrays({ worker: BigInt64Array.of(1n), sequence: BigInt64Array.of(2n), value: BigInt64Array.of(1000002n) });
     const ipc = Buffer.from(tableToIPC(table, 'stream')).toString('base64');
     const schema = Buffer.from(tableToIPC(table.slice(0,0), 'stream')).toString('base64');
     const frame = binaryEvent;
+    const { mkdtemp, rm } = await import('node:fs/promises');
+    const { existsSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const directory = await mkdtemp(join(tmpdir(), 'owner-probe-'));
+    t.after(() => rm(directory, { recursive:true, force:true }));
+    const readyFile = join(directory, 'ready');
+    let live;
     const f = await fixture(t, { handle(stream, headers) {
-      if (headers[':path'] === '/stream/v2/owner') {
+      if (headers[':path'] === '/stream/owner') {
         stream.respond({ ':status':200, 'content-type':'application/json' });
         stream.end(JSON.stringify({protocol:'boilstream-http-stream-route-v1',endpoint:f.origin}));
+      } else if (headers[':path'] === '/stream/v3') {
+        live = stream;
+        stream.respond({ ':status':200, ...liveHeaders });
+        stream.write(frame('live-ready',null,ready));
       } else {
+        assert.equal(headers[':path'], '/stream/snapshot');
         stream.respond({ ':status':200, ...binaryHeaders });
-        const cursor = headers['last-event-id'];
-        stream.write(frame('schema',schema,cursor));
-        stream.write(cursor ? frame('batch',ipc,'r1.next') : Buffer.concat([frame('snapshot',ipc),frame('snapshot-complete','{}','r1.base')]));
+        assert.equal(headers['last-event-id'], undefined);
+        stream.write(frame('schema',schema));
+        stream.end(Buffer.concat([frame('snapshot',ipc),frame('snapshot-complete','{}','r1.base')]));
       }
     } });
     async function probe(mode, expectedRows, cursor) {
@@ -667,25 +683,30 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       t.after(()=>child.kill());
       const out=[], errors=[];
       child.stdout.on('data',chunk=>out.push(chunk));child.stderr.on('data',chunk=>errors.push(chunk));
-      child.stdin.end(JSON.stringify({endpoint:`${f.origin}/stream/v2`,allowedOrigins:[f.origin],
+      const exited = once(child, 'close');
+      const endpoint = f.origin + (mode === 'live' ? '/stream/v3' : '/stream/snapshot');
+      child.stdin.end(JSON.stringify({endpoint,allowedOrigins:[f.origin],readyFile,
         ca:process.env.SSE_TEST_CERT,token,mode,expectedRows,cursor}));
-      const [code] = await once(child,'close');
+      if (mode === 'live') {
+        await waitFor(() => existsSync(readyFile));
+        live.write(frame('schema',schema));
+        live.write(frame('batch',ipc,marker(1)));
+      }
+      const [code] = await exited;
       const stdout=Buffer.concat(out).toString(),stderr=Buffer.concat(errors).toString();
       assert.ok(!stdout.includes(token) && !stderr.includes(token));
       return {code,stdout,stderr};
     }
-    for (const [mode, expectedRows, cursor, finalCursor] of [
-      ['snapshot',[[1,2,1000002]],undefined,'r1.base'],
-      ['resume-schema',[],'r1.base','r1.base'],
-      ['resume-rows',[[1,2,1000002]],'r1.base','r1.next'],
-    ]) {
-      const result=await probe(mode,expectedRows,cursor);
-      assert.equal(result.code,0,result.stderr);
-      const observed=JSON.parse(result.stdout);
-      assert.equal(observed.cursor,finalCursor);assert.equal(observed.rows,expectedRows.length);
-      assert.equal(observed.snapshots,mode==='snapshot'?1:0);
-      assert.equal(observed.discarded,0);assert.equal(observed.schemas,1);
-    }
+    const result = await probe('snapshot', [[1,2,1000002]]);
+    assert.equal(result.code,0,result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { cursor:'r1.base', rows:1, snapshots:1, discarded:0, schemas:1 });
+    assert.equal(existsSync(readyFile), false);
+    const delivery = await probe('live', [[1,2,1000002]]);
+    assert.equal(delivery.code, 0, delivery.stderr);
+    assert.deepEqual(JSON.parse(delivery.stdout), { cursor:marker(1), rows:1, snapshots:0, discarded:0, schemas:1 });
+    const resume = await probe('snapshot', [], 'r1.base');
+    assert.equal(resume.code, 1);
+    assert.equal(resume.stdout, '');
     const refused=await probe('snapshot',[[1,2,7]]);
     assert.equal(refused.code,1);assert.equal(refused.stdout,'');
     assert.equal(refused.stderr,'application_failed\n');
@@ -713,7 +734,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       await writeFile(join(directory,'producer.json'),'[]');
       const streams=new Set(),timingStreams=new WeakSet(),rows=[];let posts=0;
       const f=await fixture(t,{handle(stream,headers){
-        if (headers[':path']==='/stream/v2/owner') {
+        if (headers[':path']==='/stream/owner') {
           stream.respond({':status':200,'content-type':'application/json'});
           stream.end(JSON.stringify({protocol:'boilstream-http-stream-route-v1',endpoint:f.origin}));
         } else if (headers[':method']==='POST') {
@@ -729,24 +750,27 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
             const wire=fault==='row'?arrow(incoming.map(row=>({...row,value:999n}))):table;
             for (const subscriber of streams) {
               if (timingStreams.has(subscriber) && headers['x-boilstream-timing'] === '1')
-                subscriber.write(binaryEvent('timing', JSON.stringify({version:1,cursor:'r1.'+rows.length,
-                  samples:[{row_start:0,rows:table.numRows,ingress_to_publication_us:100,publication_to_enqueue_us:20}]})));
-              subscriber.write(frame('batch',wire,'r1.'+rows.length));
+                subscriber.write(binaryEvent('timing', JSON.stringify({version:2,cursor:marker(rows.length),
+                  samples:[{row_start:0,rows:table.numRows,ingress_to_live_enqueue_us:100,pipeline_us:[10,20,30,40]}]})));
+              subscriber.write(frame('batch',wire,marker(rows.length)));
             }
             stream.respond({':status':200,'x-boilstream-diagnostic-id':String(posts)});
             stream.end(JSON.stringify({status:'success',rows:table.numRows}));
           });
         } else {
-          stream.respond({':status':200,...binaryHeaders});
-          const cursor=headers['last-event-id'];
-          stream.write(frame('schema',arrow([{worker:0n,sequence:0n,value:0n}]).slice(0,0),cursor));
-          if (!cursor) {
+          const schema = frame('schema',arrow([{worker:0n,sequence:0n,value:0n}]).slice(0,0));
+          if (headers[':path'] === '/stream/snapshot') {
+            assert.equal(headers['last-event-id'], undefined);
+            stream.respond({':status':200,...binaryHeaders});
+            stream.write(schema);
             if (rows.length) stream.write(frame('snapshot',arrow(rows)));
-            stream.write(frame('snapshot-complete',null,'r1.'+rows.length));
-          } else {
-            const replay=rows.slice(Number(cursor.slice(3)));
-            if (replay.length) stream.write(frame('batch',arrow(replay),'r1.'+rows.length));
+            stream.end(frame('snapshot-complete',null,'r1.'+rows.length));
+            return;
           }
+          assert.equal(headers[':path'], '/stream/v3');
+          stream.respond({':status':200,...liveHeaders});
+          stream.write(frame('live-ready',null,ready));
+          stream.write(schema);
           const heartbeat=setInterval(()=>stream.write(binaryEvent('heartbeat')),10);
           if (headers['x-boilstream-timing'] === '1') timingStreams.add(stream);
           streams.add(stream);stream.on('close',()=>{clearInterval(heartbeat);streams.delete(stream);});
@@ -757,7 +781,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
       child.stdout.on('data',chunk=>out.push(chunk));child.stderr.on('data',chunk=>errors.push(chunk));
       const exited=once(child,'close');
       child.stdin.end(JSON.stringify({index:0,subscriptions:2,start:0,batches:20,size:2,intervalMs:30,
-        reconnectMs:150,slowMs:100,slowEveryMs:200,stallTimeoutMs:50,directory,endpoint:f.origin+'/stream/v2',
+        reconnectMs:150,slowMs:100,slowEveryMs:200,stallTimeoutMs:50,directory,endpoint:f.origin+'/stream/v3',
         allowedOrigins:[f.origin],ingestEndpoint:f.origin,ca:process.env.SSE_TEST_CERT,token,ingestToken:token,serverTiming:true}));
       const readyDeadline=Date.now()+5000;
       for (;;) {
@@ -785,7 +809,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
         assert.deepEqual(timings.requests.map(row=>row.serverOperation),Array.from({length:20},(_,i)=>String(i+1)));
         assert.ok(timings.requests.every(row=>row.fetchToAckMs>=row.headersMs && row.clientFileMs>=0));
         assert.ok(timings.delivery.length>0);
-        assert.ok(timings.delivery.every(row=>row.samples[0].ingress_to_publication_us===100));
+        assert.ok(timings.delivery.every(row=>row.samples[0].ingress_to_live_enqueue_us===100));
         assert.ok(timings.delivery.every(row=>row.samples.every(sample=>
           Number.isSafeInteger(sample.firstSequence) && sample.firstSequence>=0 && sample.firstSequence<40)));
         assert.ok(!JSON.stringify(timings).includes(token));
@@ -860,7 +884,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     for (let step = 0; step < 20; step++) {
       const tasks = Array.from({ length: 16 }, async (_, i) => {
         const ordinal = String(step * 16 + i);
-        const url = i % 2 ? '/stream/v2/owner' : '/ingest/' + token;
+        const url = i % 2 ? '/stream/owner' : '/ingest/' + token;
         const response = await pool.fetch(f.origin + url, { headers: { 'x-ordinal': ordinal } });
         if (i % 3) await turn();
         assert.deepEqual(await response.json(), { endpoint: f.origin, ordinal });

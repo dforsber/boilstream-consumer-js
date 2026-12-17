@@ -87,7 +87,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
 }
 
 for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
-  for (const format of ['binary', 'sse']) test(`${name}: ${format} Fetch v2 CORS, header renewal and interrupted snapshot replacement`, { timeout: 30000 }, async t => {
+  for (const format of ['binary', 'sse']) test(`${name}: ${format} finite snapshot CORS, header renewal and interrupted snapshot replacement`, { timeout: 30000 }, async t => {
     const app = createServer((req, res) => {
       if (files.has(req.url)) {
         res.writeHead(200, { 'content-type': 'text/javascript' });
@@ -113,10 +113,10 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
       requests.push({ path: req.url, authorization: req.headers.authorization, cursor: req.headers['last-event-id'], origin: req.headers.origin });
       if (requests.length === 1) { res.writeHead(401); res.end(); return; }
       assert.equal(req.headers.accept, format === 'binary' ? binaryHeaders['content-type'] : 'text/event-stream');
-      res.writeHead(200, format === 'binary' ? binaryHeaders : { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '2' });
+      res.writeHead(200, format === 'binary' ? binaryHeaders : { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '1' });
       const event = format === 'binary' ? binaryEvent : frame;
       const parts = [event('schema', empty), event('snapshot', rows)];
-      if (requests.length !== 2) parts.push(event('snapshot-complete', '{}', 'r1.base'), event('batch', rows, 'r1.live'));
+      if (requests.length !== 2) parts.push(event('snapshot-complete', '{}', 'r1.base'));
       res.end(format === 'binary' ? Buffer.concat(parts) : parts.join(''));
     });
     endpoint.listen(0, '127.0.0.1'); await once(endpoint, 'listening');
@@ -136,17 +136,16 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         onSnapshot: async table => { await Promise.resolve(); staged.push(...table.getChild('value')); },
         onSnapshotComplete: async () => { await Promise.resolve(); active.push(...staged); },
         onSnapshotDiscard: () => { discards++; staged = []; },
-        onBatch: async table => { await Promise.resolve(); active.push(...table.getChild('value')); c.close(); },
         onRefreshRequired: () => {},
         retryMinMs: 1, retryMaxMs: 2, maxRetries: 3,
       });
       try { await c.run(); } catch (error) { return { error: error.code }; }
       return { active, starts, discards, cursor: c.cursor, renewals };
-    }, {url: `http://127.0.0.1:${endpoint.address().port}/stream/v2`, format});
+    }, {url: `http://127.0.0.1:${endpoint.address().port}/stream/snapshot`, format});
     assert.equal(result.error, undefined, JSON.stringify({ result, preflights, requests: requests.length }));
-    assert.deepEqual(result, { active: [11, null, 11, 11, null, 11], starts: 2, discards: 1, cursor: 'r1.live', renewals: [false, true, false] });
+    assert.deepEqual(result, { active: [11, null, 11], starts: 2, discards: 1, cursor: 'r1.base', renewals: [false, true, false] });
     assert.ok(preflights.length >= 1 && preflights.every(value => value.includes('authorization')));
     assert.deepEqual(requests.map(request => request.authorization), [`Bearer ${'a'.repeat(64)}`, `Bearer ${'b'.repeat(64)}`, `Bearer ${'b'.repeat(64)}`]);
-    assert.ok(requests.every(request => request.path === '/stream/v2' && request.cursor === undefined && request.origin === appOrigin));
+    assert.ok(requests.every(request => request.path === '/stream/snapshot' && request.cursor === undefined && request.origin === appOrigin));
   });
 }

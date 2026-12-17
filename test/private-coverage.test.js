@@ -7,12 +7,12 @@ const options = overrides => ({ getToken: () => 'a'.repeat(64), maxRetries: 0,
   retryMinMs: 1, retryMaxMs: 1, ioTimeoutMs: 100,
   onSnapshotStart() {}, onSnapshot() {}, onSnapshotComplete() {}, onSnapshotDiscard() {},
   onBatch() {}, onRefreshRequired() {}, ...overrides });
-const client = overrides => new BoilStreamSnapshotConsumer('https://owner.example/stream/v2', options(overrides));
+const client = overrides => new BoilStreamSnapshotConsumer('https://owner.example/stream/snapshot', options(overrides));
 
 test('authenticated private coverage preserves order, duplicates and caller state', async () => {
   const markers = [live(1), live(2), live(1)];
   let input, transport;
-  const c = client({ cursor: history, fetch: async (url, init) => {
+  const c = client({ fetch: async (url, init) => {
     assert.equal(url, 'https://owner.example/stream/coverage'); transport = init;
     input = JSON.parse(init.body); return Response.json({ covered: [true, false, true] });
   } });
@@ -22,7 +22,7 @@ test('authenticated private coverage preserves order, duplicates and caller stat
   assert.equal(transport.method, 'POST'); assert.equal(transport.redirect, 'error');
   assert.equal(transport.credentials, 'omit'); assert.equal(transport.cache, 'no-store');
   assert.equal(new Headers(transport.headers).get('authorization'), `Bearer ${'a'.repeat(64)}`);
-  assert.equal(c.cursor, history); assert.equal(c.schema, null);
+  assert.equal(c.cursor, undefined); assert.equal(c.schema, null);
 });
 
 test('coverage rejects malformed and excessive inputs before network or credentials', async () => {
@@ -40,9 +40,9 @@ test('coverage bounds and validates the entire response before returning any res
     () => Response.json({ covered: [true, false], extra: 1 }), () => new Response('{'),
     () => new Response(' '.repeat(32769), { headers: { 'content-type': 'application/json' } }),
     () => Response.json({ covered: [true, false] }, { status: 403 })]) {
-    const c = client({ cursor: history, fetch: async () => reply() });
+    const c = client({ fetch: async () => reply() });
     await assert.rejects(c.compareCoverage(history, [live(1), live(2)]));
-    assert.equal(c.cursor, history, 'finite operation changed stream acknowledgement');
+    assert.equal(c.cursor, undefined, 'finite operation changed stream acknowledgement');
   }
 });
 
@@ -60,8 +60,8 @@ test('coverage shares authenticated owner discovery, retry limits and one token 
   });
   assert.deepEqual(await c.compareCoverage(history, [live(1)]), [true]);
   assert.deepEqual(auth, [false, true, false]);
-  assert.deepEqual(calls, ['https://owner.example/stream/v2/owner', 'https://new.example/stream/coverage',
-    'https://new.example/stream/coverage', 'https://owner.example/stream/v2/owner', 'https://new.example/stream/coverage']);
+  assert.deepEqual(calls, ['https://owner.example/stream/owner', 'https://new.example/stream/coverage',
+    'https://new.example/stream/coverage', 'https://owner.example/stream/owner', 'https://new.example/stream/coverage']);
 });
 
 test('close cancels finite coverage and rejects concurrent comparisons', async () => {
@@ -88,7 +88,7 @@ test('coverage transient auth retry stays pinned and a second 401 stops without 
     },
   });
   await assert.rejects(c.compareCoverage(history, []), { code: 'authentication_failed' });
-  assert.deepEqual(calls, ['https://owner.example/stream/v2/owner', ...Array(4).fill('https://new.example/stream/coverage')]);
+  assert.deepEqual(calls, ['https://owner.example/stream/owner', ...Array(4).fill('https://new.example/stream/coverage')]);
 });
 
 test('coverage validates empty and maximum batches and snapshots mutable caller input before awaiting', async () => {
@@ -107,7 +107,7 @@ test('coverage validates empty and maximum batches and snapshots mutable caller 
 test('coverage rejects untrusted routes before credentials reach another origin', async () => {
   let calls = 0;
   const c = client({ ownerRouting: { allowedOrigins: [] }, fetch: async url => {
-    calls++; assert.equal(url, 'https://owner.example/stream/v2/owner');
+    calls++; assert.equal(url, 'https://owner.example/stream/owner');
     return Response.json({ protocol: 'boilstream-http-stream-route-v1', endpoint: 'https://untrusted.example' });
   } });
   await assert.rejects(c.compareCoverage(history, [live(1)]), { code: 'invalid_owner_route' });
@@ -116,8 +116,8 @@ test('coverage rejects untrusted routes before credentials reach another origin'
 
 test('finite coverage deadline cancels stalled body without acknowledging or leaking response', async () => {
   let cancelled = 0;
-  const c = client({ cursor: history, ioTimeoutMs: 20, fetch: async () =>
+  const c = client({ ioTimeoutMs: 20, fetch: async () =>
     new Response(new ReadableStream({ cancel() { cancelled++; } }), { headers: { 'content-type': 'application/json' } }) });
   await assert.rejects(c.compareCoverage(history, [live(1)]), { code: 'retry_exhausted' });
-  assert.equal(cancelled, 1); assert.equal(c.cursor, history);
+  assert.equal(cancelled, 1); assert.equal(c.cursor, undefined);
 });

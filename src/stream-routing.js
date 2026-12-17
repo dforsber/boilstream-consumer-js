@@ -24,7 +24,7 @@ export function ownerRoutingPolicy(seed, options) {
     if (!origin) return null;
     trustedOrigins.add(origin);
   }
-  return { discoveryUrl: `${seedOrigin}/stream/v2/owner`, trustedOrigins };
+  return { discoveryUrl: `${seedOrigin}/stream/owner`, trustedOrigins };
 }
 
 export function decodeOwnerRoute(text, trustedOrigins) {
@@ -32,7 +32,7 @@ export function decodeOwnerRoute(text, trustedOrigins) {
   try { value = JSON.parse(text); } catch { return null; }
   if (!value || value.protocol !== 'boilstream-http-stream-route-v1') return null;
   const origin = trustedOwnerOrigin(value.endpoint, trustedOrigins);
-  return origin ? `${origin}/stream/v2` : null;
+  return origin;
 }
 
 export function responseAction(status) {

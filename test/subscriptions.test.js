@@ -32,7 +32,7 @@ function fixture(maxSubscriptions = 3) {
     maxSubscriptions,
     subscription(topic, context) {
       contexts.push(context);
-      return { url: 'https://owner.example/stream/v2', options: {
+      return { url: 'https://owner.example/stream/snapshot', options: {
         cursor: 'r1.retained', getToken: () => 'a'.repeat(64),
         onSnapshotStart() {}, onSnapshot() {}, onSnapshotComplete() {}, onSnapshotDiscard() {},
         onBatch: (...args) => events.push([topic, ...args]), onRefreshRequired() {},
@@ -129,7 +129,7 @@ test('factory refusal is terminal; reentrant logout cannot start stale consumers
   manager.set(scope(['one'])); manager.set(scope(['one']));
   assert.equal(errors,1); assert.equal(created,0); await manager.close();
   const logout = new BoilStreamSubscriptions({
-    subscription() { logout.set(null); return {url:'https://owner.example/stream/v2',options:{}}; },
+    subscription() { logout.set(null); return {url:'https://owner.example/stream/snapshot',options:{}}; },
     createConsumer() { created++; },
   });
   logout.set(scope(['one','two']));

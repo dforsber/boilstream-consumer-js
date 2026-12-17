@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { setImmediate as turn } from 'node:timers/promises';
 import { tableFromArrays, tableToIPC } from 'apache-arrow';
-import { BoilStreamSnapshotConsumer, StreamError } from 'boilstream-consumer';
+import { BoilStreamLiveConsumer, BoilStreamSnapshotConsumer, StreamError } from 'boilstream-consumer';
 
 const TOKEN = 'a'.repeat(64), RENEWED = 'b'.repeat(64);
 const table = tableFromArrays({ value: [11, null, 11] });
@@ -36,50 +36,63 @@ async function server(t, handle) {
     await new Promise(resolve => s.close(resolve));
     assert.deepEqual(failures, []);
   });
-  return { url: `https://127.0.0.1:${s.address().port}/stream/v2`, requests };
+  return { url: `https://127.0.0.1:${s.address().port}/stream/snapshot`, requests };
 }
-const headers = res => res.writeHead(200, { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '2' });
+const headers = res => res.writeHead(200, { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '1' });
+
+const liveHeaders = res => res.writeHead(200, { 'content-type': 'text/event-stream', 'x-boilstream-sse-version': '3' });
+const identity = 'l1.' + '07'.repeat(16) + '.' + '1'.repeat(16) + '.' + '2'.repeat(16) + '.';
+const ready = identity + '3.' + '0'.repeat(16);
+const marker = n => identity + '0.' + String(n).padStart(16, '0');
+const liveStart = event('live-ready', '{}', ready) + event('schema', schema);
+function subscribe(url, options) {
+  return new BoilStreamLiveConsumer(new URL('/stream/v3', url).href, {
+    onLiveStart({ historyIncluded }) { assert.equal(historyIncluded, false); },
+    onBatch() { assert.fail('unexpected live batch'); },
+    ...options,
+  });
+}
 
 if (process.env.SSE_TEST_UNTRUSTED) {
-  test('Fetch v2 refuses untrusted TLS without sending credentials', { timeout: 5000 }, async t => {
+  test('Fetch snapshot refuses untrusted TLS without sending credentials', { timeout: 5000 }, async t => {
     const s = await server(t, () => assert.fail('untrusted HTTP reached server'));
     const c = new BoilStreamSnapshotConsumer(s.url, defaults({ maxRetries: 0 }));
     await assert.rejects(c.run(), { code: 'retry_exhausted' });
     assert.equal(s.requests.length, 0);
   });
 } else {
-  test('trusted HTTPS discovery moves owners and resumes after 421 without replacing committed rows', { timeout: 5000 }, async t => {
+  test('trusted HTTPS discovery moves owners and rejoins after 421 without replacing committed rows', { timeout: 5000 }, async t => {
     const applied = [], tokens = [];
     const first = await server(t, (_req, res) => {
-      headers(res); res.end(initial + event('batch', ipc, 'r1.first'));
+      liveHeaders(res); res.end(liveStart + event('batch', ipc, marker(1)));
     });
     const second = await server(t, (_req, res, n) => {
       // Fetch may internally retry one 421 on a fresh connection. Refuse both
       // so the SDK's own bounded rediscovery path is exercised as well.
       if (n <= 2) { res.writeHead(421); res.end('wrong owner'); return; }
-      headers(res); res.end(event('schema', schema, 'r1.first') + event('batch', ipc, 'r1.second'));
+      liveHeaders(res); res.end(liveStart + event('batch', ipc, marker(2)));
     });
     const seed = await server(t, (req, res, n) => {
-      assert.equal(req.url, '/stream/v2/owner');
+      assert.equal(req.url, '/stream/owner');
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ protocol: 'boilstream-http-stream-route-v1',
         endpoint: new URL(n === 1 ? first.url : second.url).origin }));
     });
-    const c = new BoilStreamSnapshotConsumer(seed.url, defaults({
+    const c = subscribe(seed.url, defaults({
       ownerRouting: { allowedOrigins: [new URL(first.url).origin, new URL(second.url).origin] },
       getToken: context => { tokens.push(context.unauthorized); return TOKEN; },
       onSnapshot: rows => applied.push(...rows.getChild('value')),
-      onBatch: (rows, cursor) => { applied.push(...rows.getChild('value')); if (cursor === 'r1.second') c.close(); },
+      onBatch: (rows, cursor) => { applied.push(...rows.getChild('value')); if (cursor === marker(2)) c.close(); },
       onSnapshotDiscard: () => assert.fail('committed snapshot discarded'),
       onRefreshRequired: () => assert.fail('routing invalidated the view'),
     }));
     t.after(() => c.close());
     await c.run();
-    assert.equal(c.cursor, 'r1.second');
-    assert.deepEqual(applied, [11, null, 11, 11, null, 11, 11, null, 11]);
+    assert.equal(c.cursor, marker(2));
+    assert.deepEqual(applied, [11, null, 11, 11, null, 11]);
     assert.deepEqual(tokens, [false, false, false]);
     assert.ok(second.requests.length >= 2);
-    assert.ok(second.requests.every(r => r.headers['last-event-id'] === 'r1.first'));
+    assert.ok(second.requests.every(r => r.headers['last-event-id'] === marker(1)));
     assert.equal(seed.requests.length, 3);
     for (const r of [...seed.requests, ...first.requests, ...second.requests]) {
       assert.equal(r.headers.authorization, `Bearer ${TOKEN}`);
@@ -99,56 +112,56 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(seed.requests.length, 1);
   });
 
-  const samples = [{row_start:0, rows:2, ingress_to_publication_us:12500, publication_to_enqueue_us:750},
-    {row_start:2, rows:1, ingress_to_publication_us:1000, publication_to_enqueue_us:750}];
-  const timing = (overrides = {}) => event('timing', JSON.stringify({version:1,cursor:'r1.timed',samples,...overrides}));
+  const samples = [{row_start:0, rows:2, ingress_to_live_enqueue_us:12500, pipeline_us:[100,200,200,12000]},
+    {row_start:2, rows:1, ingress_to_live_enqueue_us:1000, pipeline_us:[100,200,200,500]}];
+  const timing = (overrides = {}) => event('timing', JSON.stringify({version:2,cursor:marker(1),samples,...overrides}));
 
   test('opt-in timing is associated with its batch and cannot commit ahead of the application', {timeout:5000}, async t => {
     const entered = deferred(), release = deferred(), contexts = [];
-    const s = await server(t, (_req,res) => { headers(res); res.end(initial + timing() + event('batch',ipc,'r1.timed') + event('batch',ipc,'r1.untimed')); });
-    const c = new BoilStreamSnapshotConsumer(s.url, defaults({serverTiming:true,
+    const s = await server(t, (_req,res) => { liveHeaders(res); res.end(liveStart + timing() + event('batch',ipc,marker(1)) + event('batch',ipc,marker(2))); });
+    const c = subscribe(s.url, defaults({serverTiming:true,
       onBatch: async (_table,id,context) => {
         contexts.push(context.serverTiming);
-        if (id === 'r1.timed') { entered.resolve(); await release.promise; } else c.close();
+        if (id === marker(1)) { entered.resolve(); await release.promise; } else c.close();
       },
     }));
     t.after(() => c.close());
     const running = c.run(); await entered.promise;
-    assert.equal(c.cursor,'r1.base'); assert.deepEqual(contexts,[samples]);
+    assert.equal(c.cursor,undefined); assert.deepEqual(contexts,[samples]);
     release.resolve(); await running;
-    assert.deepEqual(contexts,[samples,undefined]); assert.equal(c.cursor,'r1.untimed');
+    assert.deepEqual(contexts,[samples,undefined]); assert.equal(c.cursor,marker(2));
     assert.equal(s.requests[0].headers['x-boilstream-timing'],'1');
   });
 
-  test('disconnect between timing and data resumes from applied cursor without stale metadata', {timeout:5000}, async t => {
+  test('disconnect between timing and data rejoins with the last applied marker without stale metadata', {timeout:5000}, async t => {
     const s = await server(t, (_req,res,n) => {
-      headers(res); res.end(n === 1 ? initial + timing() : event('schema',schema,'r1.base') + event('batch',ipc,'r1.timed'));
+      liveHeaders(res); res.end(n === 1 ? liveStart + timing() : liveStart + event('batch',ipc,marker(1)));
     });
-    const c = new BoilStreamSnapshotConsumer(s.url, defaults({serverTiming:true,
+    const c = subscribe(s.url, defaults({serverTiming:true,
       onBatch: (_table,_id,context) => { assert.equal(context.serverTiming,undefined); c.close(); },
     }));
     await c.run();
-    assert.deepEqual(s.requests.map(r => r.headers['last-event-id']),[undefined,'r1.base']);
-    assert.equal(c.cursor,'r1.timed');
+    assert.deepEqual(s.requests.map(r => r.headers['last-event-id']),[undefined,undefined]);
+    assert.equal(c.cursor,marker(1));
   });
 
   for (const [label, frame, enabled = true] of [
     ['unsolicited',timing(),false],
-    ['wrong cursor',timing({cursor:'r1.wrong'})],
+    ['wrong cursor',timing({cursor:marker(9)})],
     ['overlap',timing({samples:[samples[0],{...samples[1],row_start:1}]})],
     ['out of range',timing({samples:[{...samples[0],rows:4}]})],
-    ['negative',timing({samples:[{...samples[0],publication_to_enqueue_us:-1}]})],
+    ['negative',timing({samples:[{...samples[0],ingress_to_live_enqueue_us:-1}]})],
     ['zero rows',timing({samples:[{...samples[0],rows:0}]})],
-    ['unsafe sum',timing({samples:[{...samples[0],ingress_to_publication_us:Number.MAX_SAFE_INTEGER}]})],
+    ['unsafe sum',timing({samples:[{...samples[0],ingress_to_live_enqueue_us:Number.MAX_SAFE_INTEGER+1}]})],
     ['too many samples',timing({samples:Array(65).fill(samples[0])})],
     ['oversized',event('timing',' '.repeat(24*1024+1))],
     ['malformed JSON',event('timing','{')],
-    ['unexpected id',event('timing',JSON.stringify({version:1,cursor:'r1.timed',samples}),'r1.timed')],
+    ['unexpected id',event('timing',JSON.stringify({version:2,cursor:marker(1),samples}),marker(1))],
     ['duplicate',timing()+timing()],
   ]) {
     test(`invalid timing ${label} fails closed before applying data`, {timeout:5000}, async t => {
-      const s = await server(t, (_req,res) => { headers(res); res.end(initial + frame + event('batch',ipc,'r1.timed')); });
-      const c = new BoilStreamSnapshotConsumer(s.url, defaults({serverTiming:enabled,
+      const s = await server(t, (_req,res) => { liveHeaders(res); res.end(liveStart + frame + event('batch',ipc,marker(1))); });
+      const c = subscribe(s.url, defaults({serverTiming:enabled,
         onBatch: () => assert.fail('invalid timing delivered'),
       }));
       await assert.rejects(c.run(),{code:'invalid_timing'});
@@ -158,52 +171,30 @@ if (process.env.SSE_TEST_UNTRUSTED) {
   }
 
   test('timing opt-in accepts older servers without diagnostics', {timeout:5000}, async t => {
-    const s = await server(t, (_req,res) => { headers(res); res.end(initial + event('batch',ipc,'r1.old')); });
-    const c = new BoilStreamSnapshotConsumer(s.url, defaults({serverTiming:true,
+    const s = await server(t, (_req,res) => { liveHeaders(res); res.end(liveStart + event('batch',ipc,marker(1))); });
+    const c = subscribe(s.url, defaults({serverTiming:true,
       onBatch: (_table,_id,context) => { assert.equal(context.serverTiming,undefined); c.close(); },
     }));
-    await c.run(); assert.equal(c.cursor,'r1.old');
+    await c.run(); assert.equal(c.cursor,marker(1));
   });
 
-  test('snapshot activation and live resume wait for async app commits over real TLS', { timeout: 5000 }, async t => {
-    const completing = deferred(), commit = deferred(), applying = deferred(), applied = deferred();
-    const staged = [], active = [], callbacks = [];
-    const s = await server(t, (_req, res, n) => {
-      headers(res);
-      res.end(n === 1 ? initial + event('batch', ipc, 'r1.live1')
-        : event('schema', schema, 'r1.live1') + event('batch', ipc, 'r1.live2'));
-    });
+  test('snapshot activation waits for local commit and finishes with no live subscription', {timeout:5000}, async t => {
+    const entered = deferred(), release = deferred(), staged = [];
+    const s = await server(t, (_req, res) => { headers(res); res.end(initial); });
     const c = new BoilStreamSnapshotConsumer(s.url, defaults({
-      onSnapshotStart: () => { callbacks.push('start'); },
-      onSnapshot: async rows => { staged.push(...rows.getChild('value')); await turn(); },
-      onSnapshotComplete: async id => { completing.resolve(); await commit.promise; active.push(...staged); callbacks.push(id); },
-      onSnapshotDiscard: () => assert.fail('committed snapshot discarded'),
-      onBatch: async (rows, id) => {
-        if (id === 'r1.live1') { applying.resolve(); await applied.promise; }
-        active.push(...rows.getChild('value')); callbacks.push(id);
-        if (id === 'r1.live2') c.close();
-      },
-      onRefreshRequired: () => assert.fail('healthy subscription refreshed'),
+      onSnapshot: rows => staged.push(...rows.getChild('value')),
+      onSnapshotComplete: async () => { entered.resolve(); await release.promise; },
+      onSnapshotDiscard: () => assert.fail('completed snapshot discarded'),
     }));
-    t.after(() => c.close());
     const running = c.run();
-    await completing.promise;
+    await entered.promise;
     assert.equal(c.cursor, undefined);
-    assert.deepEqual(active, []);
-    commit.resolve();
-    await applying.promise;
-    assert.equal(c.cursor, 'r1.base');
-    assert.equal(s.requests.length, 1, 'reconnected before application completed');
-    applied.resolve();
+    assert.deepEqual(staged, [11, null, 11]);
+    release.resolve();
     await running;
-    assert.equal(c.cursor, 'r1.live2');
-    assert.deepEqual(callbacks, ['start', 'r1.base', 'r1.live1', 'r1.live2']);
-    assert.deepEqual(active, [11, null, 11, 11, null, 11, 11, null, 11]);
-    assert.deepEqual(s.requests.map(r => r.headers['last-event-id']), [undefined, 'r1.live1']);
-    for (const request of s.requests) {
-      assert.equal(request.path, '/stream/v2');
-      assert.equal(request.headers.authorization, `Bearer ${TOKEN}`);
-    }
+    assert.equal(c.cursor, 'r1.base');
+    assert.equal(s.requests.length, 1);
+    assert.equal(s.requests[0].path, '/stream/snapshot');
   });
 
   test('interrupted provisional snapshot restarts without a cursor and replaces staged rows', { timeout: 5000 }, async t => {
@@ -229,10 +220,10 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     const renewals = [];
     const s = await server(t, (_req, res, n) => {
       if (n === 1) { res.writeHead(401); res.end('private response body'); return; }
-      headers(res); res.end(event('schema', schema, 'r1.persisted') + event('batch', ipc, 'r1.next'));
+      liveHeaders(res); res.end(liveStart + event('batch', ipc, marker(2)));
     });
-    const c = new BoilStreamSnapshotConsumer(s.url, defaults({
-      cursor: 'r1.persisted',
+    const c = subscribe(s.url, defaults({
+      cursor: marker(1),
       getToken: ({ unauthorized }) => { renewals.push(unauthorized); return unauthorized ? RENEWED : TOKEN; },
       onSnapshotStart: () => assert.fail('resume started new snapshot'),
       onBatch: () => { c.close(); },
@@ -240,8 +231,8 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     await c.run();
     assert.deepEqual(renewals, [false, true]);
     assert.deepEqual(s.requests.map(r => r.headers.authorization), [`Bearer ${TOKEN}`, `Bearer ${RENEWED}`]);
-    assert.deepEqual(s.requests.map(r => r.headers['last-event-id']), ['r1.persisted', 'r1.persisted']);
-    assert.equal(c.cursor, 'r1.next');
+    assert.deepEqual(s.requests.map(r => r.headers['last-event-id']), [marker(1), marker(1)]);
+    assert.equal(c.cursor, marker(2));
   });
 
   for (const failure of ['commit', 'discard', 'refresh']) {
@@ -315,7 +306,7 @@ if (process.env.SSE_TEST_UNTRUSTED) {
   test('persistent 401 has one renewal attempt and terminal state invalidation', { timeout: 5000 }, async t => {
     let refreshed = 0;
     const s = await server(t, (_req, res) => { res.writeHead(401); res.end(TOKEN); });
-    const c = new BoilStreamSnapshotConsumer(s.url, defaults({ cursor: 'r1.old', maxRetries: 8, onRefreshRequired: () => { refreshed++; } }));
+    const c = subscribe(s.url, defaults({ cursor: marker(1), maxRetries: 8, onRefreshRequired: () => { refreshed++; } }));
     await assert.rejects(c.run(), error => error instanceof StreamError && error.code === 'authentication_failed' && !error.message.includes(TOKEN));
     assert.equal(s.requests.length, 2);
     assert.equal(refreshed, 1);
@@ -332,7 +323,7 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     ['refresh_required', res => { headers(res); res.end(event('refresh-required', 'malformed') + initial); }],
   ];
   for (const [code, respond] of failures) {
-    test(`v2 ${code} fails closed without retry or activation`, { timeout: 5000 }, async t => {
+    test(`snapshot ${code} fails closed without retry or activation`, { timeout: 5000 }, async t => {
       let refreshed = 0;
       const s = await server(t, (_req, res) => respond(res));
       const c = new BoilStreamSnapshotConsumer(s.url, defaults({
@@ -349,8 +340,8 @@ if (process.env.SSE_TEST_UNTRUSTED) {
 
   test('application failure suppresses already queued batches and clears resume state', { timeout: 5000 }, async t => {
     let calls = 0, refreshed = 0;
-    const s = await server(t, (_req, res) => { headers(res); res.end(initial + event('batch', ipc, 'r1.first') + event('batch', ipc, 'r1.second')); });
-    const c = new BoilStreamSnapshotConsumer(s.url, defaults({
+    const s = await server(t, (_req, res) => { liveHeaders(res); res.end(liveStart + event('batch', ipc, marker(1)) + event('batch', ipc, marker(2))); });
+    const c = subscribe(s.url, defaults({
       onBatch: async () => { calls++; await turn(); throw new Error(TOKEN); },
       onRefreshRequired: () => { refreshed++; },
     }));
@@ -361,8 +352,8 @@ if (process.env.SSE_TEST_UNTRUSTED) {
 
   test('closing inside a failing commit does not hide application failure', { timeout: 5000 }, async t => {
     let refreshed = 0;
-    const s = await server(t, (_req, res) => { headers(res); res.end(initial + event('batch', ipc, 'r1.failed')); });
-    const c = new BoilStreamSnapshotConsumer(s.url, defaults({
+    const s = await server(t, (_req, res) => { liveHeaders(res); res.end(liveStart + event('batch', ipc, marker(1))); });
+    const c = subscribe(s.url, defaults({
       onBatch: async () => { c.close(); throw new Error(TOKEN); },
       onRefreshRequired: () => { refreshed++; },
     }));
@@ -374,8 +365,8 @@ if (process.env.SSE_TEST_UNTRUSTED) {
   test('close waits for the in-flight commit and suppresses queued data', { timeout: 5000 }, async t => {
     const applying = deferred(), committed = deferred();
     let calls = 0, settled = false;
-    const s = await server(t, (_req, res) => { headers(res); res.end(initial + event('batch', ipc, 'r1.first') + event('batch', ipc, 'r1.second')); });
-    const c = new BoilStreamSnapshotConsumer(s.url, defaults({
+    const s = await server(t, (_req, res) => { liveHeaders(res); res.end(liveStart + event('batch', ipc, marker(1)) + event('batch', ipc, marker(2))); });
+    const c = subscribe(s.url, defaults({
       onBatch: async (_table, _cursor, { signal }) => {
         calls++; applying.resolve(); await committed.promise;
         assert.equal(signal.aborted, true);
@@ -386,9 +377,9 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     await applying.promise;
     c.close(); await turn();
     assert.equal(settled, false);
-    assert.equal(c.cursor, 'r1.base');
+    assert.equal(c.cursor, undefined);
     committed.resolve(); await running;
-    assert.equal(c.cursor, 'r1.first');
+    assert.equal(c.cursor, marker(1));
     assert.equal(calls, 1);
     assert.equal(s.requests.length, 1);
   });
@@ -396,29 +387,29 @@ if (process.env.SSE_TEST_UNTRUSTED) {
   test('503 retries preserve committed state and bounded hints without activating a snapshot', { timeout: 5000 }, async t => {
     const s = await server(t, (_req, res, n) => {
       if (n === 1) { res.writeHead(503, { 'retry-after': '99999999999' }); res.end(TOKEN); return; }
-      headers(res); res.end(event('schema', schema, 'r1.old') + event('batch', ipc, 'r1.new'));
+      liveHeaders(res); res.end(liveStart + event('batch', ipc, marker(2)));
     });
-    const c = new BoilStreamSnapshotConsumer(s.url, defaults({
-      cursor: 'r1.old', onSnapshotStart: () => assert.fail('resume activated snapshot'),
+    const c = subscribe(s.url, defaults({
+      cursor: marker(1), onSnapshotStart: () => assert.fail('resume activated snapshot'),
       onBatch: () => { c.close(); },
     }));
     await c.run();
-    assert.equal(c.cursor, 'r1.new');
-    assert.deepEqual(s.requests.map(r => r.headers['last-event-id']), ['r1.old', 'r1.old']);
+    assert.equal(c.cursor, marker(2));
+    assert.deepEqual(s.requests.map(r => r.headers['last-event-id']), [marker(1), marker(1)]);
   });
 
   for (const interruption of ['eof', '503']) {
-    test(`${interruption} retry exhaustion retains the applied view and resumes in a new consumer`, { timeout: 5000 }, async t => {
+    test(`${interruption} retry exhaustion retains the applied view and rejoins in a new consumer`, { timeout: 5000 }, async t => {
       const active = [];
       let snapshots = 0, refreshed = 0, discarded = 0, recovery = false;
       const s = await server(t, (_req, res, n) => {
         if (n > 1 && !recovery && interruption === '503') {
           res.writeHead(503); res.end(); return;
         }
-        headers(res);
-        res.end(n === 1 ? initial + event('batch', ipc, 'r1.applied')
-          : event('schema', schema, 'r1.applied') + (recovery
-            ? event('batch', ipc, 'r1.fresh')
+        liveHeaders(res);
+        res.end(n === 1 ? liveStart + event('batch', ipc, marker(1))
+          : liveStart + (recovery
+            ? event('batch', ipc, marker(2))
             : 'event: batch\nid: r1.incomplete\ndata: {'));
       });
       const options = defaults({
@@ -429,23 +420,23 @@ if (process.env.SSE_TEST_UNTRUSTED) {
         onSnapshotDiscard: () => { discarded++; },
         onRefreshRequired: () => { refreshed++; active.length = 0; },
       });
-      const c = new BoilStreamSnapshotConsumer(s.url, options);
+      const c = subscribe(s.url, options);
       await assert.rejects(c.run(), { code: 'retry_exhausted' });
-      assert.equal(c.cursor, 'r1.applied');
+      assert.equal(c.cursor, marker(1));
       assert.ok(c.schema);
-      assert.deepEqual(active, [11, null, 11, 11, null, 11]);
-      assert.deepEqual([snapshots, discarded, refreshed], [1, 0, 0]);
-      assert.deepEqual(s.requests.map(r => r.headers['last-event-id']), [undefined, 'r1.applied']);
+      assert.deepEqual(active, [11, null, 11]);
+      assert.deepEqual([snapshots, discarded, refreshed], [0, 0, 0]);
+      assert.deepEqual(s.requests.map(r => r.headers['last-event-id']), [undefined, marker(1)]);
       recovery = true;
-      const next = new BoilStreamSnapshotConsumer(s.url, {
+      const next = subscribe(s.url, {
         ...options, cursor: c.cursor,
         onBatch: rows => { active.push(...rows.getChild('value')); next.close(); },
       });
       await next.run();
-      assert.equal(next.cursor, 'r1.fresh');
-      assert.deepEqual(active, [11, null, 11, 11, null, 11, 11, null, 11]);
-      assert.deepEqual([snapshots, discarded, refreshed], [1, 0, 0]);
-      assert.equal(s.requests[2].headers['last-event-id'], 'r1.applied');
+      assert.equal(next.cursor, marker(2));
+      assert.deepEqual(active, [11, null, 11, 11, null, 11]);
+      assert.deepEqual([snapshots, discarded, refreshed], [0, 0, 0]);
+      assert.equal(s.requests[2].headers['last-event-id'], marker(1));
     });
   }
 
@@ -471,8 +462,8 @@ if (process.env.SSE_TEST_UNTRUSTED) {
     test(`401 at retry budget ${maxRetries} still invalidates retained state`, { timeout: 5000 }, async t => {
       let refreshed = 0;
       const s = await server(t, (_req, res) => { res.writeHead(401); res.end(); });
-      const c = new BoilStreamSnapshotConsumer(s.url, defaults({
-        cursor: 'r1.old', maxRetries, onRefreshRequired: () => { refreshed++; },
+      const c = subscribe(s.url, defaults({
+        cursor: marker(1), maxRetries, onRefreshRequired: () => { refreshed++; },
       }));
       await assert.rejects(c.run(), { code: 'authentication_failed' });
       assert.equal(c.cursor, undefined);

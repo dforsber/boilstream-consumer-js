@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Optional live-server smoke of the actual v2 example. Requires a quiet append-only
+// Optional live-server smoke of the actual v3 example. Requires a quiet append-only
 // fixture topic, matching tokens and NODE_EXTRA_CA_CERTS for a private test CA.
 // Browser -> loopback HTTP proxy -> verified server HTTPS; not deployed-edge qualification.
 import assert from 'node:assert/strict';
@@ -16,10 +16,10 @@ assert.notEqual(process.env.NODE_TLS_REJECT_UNAUTHORIZED, '0', 'TLS verification
 const upstream = new URL(SERVER_URL);
 assert.equal(upstream.protocol, 'https:');
 const server = createServer((req, res) => {
-  if (req.url !== '/stream/v2' || req.method !== 'GET') return serveExample(req, res);
+  if (req.url !== '/stream/v3' || req.method !== 'GET') return serveExample(req, res);
   const headers = { accept: req.headers.accept ?? 'application/vnd.boilstream.arrow-stream' };
   for (const name of ['authorization', 'last-event-id']) if (req.headers[name]) headers[name] = req.headers[name];
-  const request = https.request(new URL('/stream/v2', upstream), { headers, rejectUnauthorized: true }, response => {
+  const request = https.request(new URL('/stream/v3', upstream), { headers, rejectUnauthorized: true }, response => {
     res.writeHead(response.statusCode, response.headers); response.pipe(res);
   });
   request.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
@@ -33,9 +33,9 @@ try {
   browser = await chromium.launch();
   const page = await browser.newPage();
   await page.goto(origin);
-  await page.locator('#endpoint').fill(`${origin}/stream/v2`);
+  await page.locator('#endpoint').fill(`${origin}/stream/v3`);
   await page.locator('#token').fill(STREAM_TOKEN);
-  await page.locator('#start').click();
+  await page.locator('#live').click();
   await page.waitForFunction(() => document.querySelector('#status').textContent === 'live');
   const baseline = Number(await page.locator('#rows').textContent());
   const table = tableFromColumns({
@@ -49,11 +49,11 @@ try {
   });
   assert.ok(response.ok, `Fixture ingestion status ${response.status}`);
   await page.waitForFunction(expected => Number(document.querySelector('#rows').textContent) === expected, baseline + 3);
-  assert.match(await page.locator('#cursor').textContent(), /^r1\./);
+  assert.match(await page.locator('#cursor').textContent(), /^l1\./);
   await page.locator('#stop').click();
   await page.waitForFunction(() => document.querySelector('#status').textContent === 'stopped');
   assert.equal(new URL(page.url()).search, '');
-  console.log('PASS actual v2 browser example: complete snapshot, three live rows, committed cursor, disposal');
+  console.log('PASS actual v3 browser example: live admission, three live rows, live marker, disposal');
 } finally {
   await browser?.close();
   server.closeAllConnections();

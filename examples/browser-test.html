@@ -18,17 +18,17 @@
   <p>This demo keeps at most 10,000 rows and one million JSON characters in memory. Reloading loses both rows and cursor.
     Use an ungoverned, append-only topic and a stream-purpose token. Credentials stay out of URLs and browser storage.</p>
   <form id="connect">
-    <label>Endpoint <input id="endpoint" type="url" value="https://localhost:8443/stream/v2" required></label>
+    <label>Endpoint <input id="endpoint" type="url" value="https://localhost:8443/stream/snapshot" required></label>
     <label>Stream token <input id="token" type="password" autocomplete="off" required></label>
     <button id="start" type="submit">Fresh snapshot</button>
-    <button id="resume" type="button" disabled>Resume retained state</button>
+    <button id="live" type="button">Watch live</button>
     <button id="stop" type="button" disabled>Stop</button>
   </form>
   <p>Status: <strong id="status" role="status">idle</strong></p>
-  <p>Committed rows: <span id="rows">0</span></p>
-  <p>Committed cursor: <code id="cursor">none</code></p>
-  <pre id="preview" aria-label="First ten committed rows">[]</pre>
-  <p>Snapshot rows stay private until completion. Resume uses the cursor paired with the retained rows.
+  <p>Displayed rows: <span id="rows">0</span></p>
+  <p>Last marker: <code id="cursor">none</code></p>
+  <pre id="preview" aria-label="First ten displayed rows">[]</pre>
+  <p>Snapshot rows stay private until completion. Watch live starts a separate view from now. Each action clears the previous view.
     After refresh or an expired/revoked token, supply a valid token and request a fresh snapshot.
     This demo does not implement an application login or token-renewal service.</p>
   <script type="module" src="/examples/browser-demo.js"></script>

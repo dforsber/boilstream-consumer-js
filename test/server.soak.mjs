@@ -7,7 +7,7 @@ import { readFile, writeFile, rename } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { tableFromArrays, tableToIPC, Table, RecordBatch, Schema } from 'apache-arrow';
-import { BoilStreamSnapshotConsumer } from '../src/index.js';
+import { BoilStreamLiveConsumer, BoilStreamSnapshotConsumer } from '../src/index.js';
 import { createHttp2Fetch } from '../src/native-h2.js';
 import { workload, rowIndices, distribution } from './soak-policy.mjs';
 
@@ -21,7 +21,7 @@ async function main() {
   assert.ok(isAbsolute(config.directory));
   assert.equal(Boolean(config.ingestToken), plan.index === 0);
   assert.equal(config.allowedOrigins.length,1);
-  assert.equal(config.endpoint,config.allowedOrigins[0]+'/stream/v2');
+  assert.equal(config.endpoint,config.allowedOrigins[0]+'/stream/v3');
   assert.equal(config.ingestEndpoint,config.allowedOrigins[0]);
   const file = name => join(config.directory, name);
   const read = async name => JSON.parse(await readFile(file(name), 'utf8'));
@@ -31,7 +31,7 @@ async function main() {
   };
   const pool = createHttp2Fetch({ allowedOrigins:config.allowedOrigins, ca:await readFile(config.ca),stallTimeoutMs:plan.stallTimeoutMs });
   const states = Array.from({length:plan.subscriptions}, () => ({
-    seen:new Uint8Array(plan.end), rows:0, ready:false, starts:0, reconnects:0,
+    seen:new Uint8Array(plan.end), live:new Uint8Array(plan.end), rows:0, ready:false, starts:0, reconnects:0,
     opensAfterReady:0, pauses:0, slowAt:0, consumer:null, run:null,
   }));
   states.forEach((state,index)=>{state.slow=Boolean(plan.slowMs && index===states.length-1);});
@@ -47,14 +47,15 @@ async function main() {
   let stopping=false, failure, phaseStart=0, issued=plan.start, accepted=0, maximumSessions=0, refreshes=0, discards=0;
   const captureFailure = error => { failure ??= error; };
   const check = () => { if (failure) throw failure; };
-  const apply = async (state, table, live) => {
-    const indices = rowIndices(table.toArray(),state.seen,live ? plan.end : plan.start);
-    const timing = live && indices.length ? await read('producer.json') : [];
+  const apply = async (state, table) => {
+    const indices = rowIndices(table.toArray(),state.live,plan.end);
+    const timing = indices.length ? await read('producer.json') : [];
     const now = Date.now();
     const batches = new Set();
     for (const index of indices) {
-      state.seen[index] = 1; state.rows++;
-      if (live) batches.add(Math.floor((index-plan.start)/plan.size));
+      state.live[index] = 1;
+      if (!state.seen[index]) { state.seen[index] = 1; state.rows++; }
+      batches.add(Math.floor((index-plan.start)/plan.size));
     }
     for (const batch of batches) {
       assert.ok(batch >= 0 && Number.isFinite(timing[batch]) && timing[batch] <= now);
@@ -63,19 +64,41 @@ async function main() {
   };
   function start(state, index, cursor) {
     state.starts++;
-    const consumer = new BoilStreamSnapshotConsumer(config.endpoint, {
+    const consumer = new BoilStreamLiveConsumer(config.endpoint, {
       cursor, ownerRouting:{allowedOrigins:config.allowedOrigins},
       serverTiming: config.serverTiming === true,
       fetch: async (url, options) => {
-        if (new URL(url).pathname === '/stream/v2' && state.ready) state.opensAfterReady++;
+        if (new URL(url).pathname === '/stream/v3' && state.ready) state.opensAfterReady++;
         return pool.fetch(url,options);
       },
       getToken: ({unauthorized}) => { assert.equal(unauthorized,false); return config.token; },
       ioTimeoutMs:30000,
-      onSnapshotStart() { assert.equal(state.ready,false); assert.equal(state.rows,0); },
-      onSnapshot: table => apply(state,table,false),
-      onSnapshotComplete() { assert.equal(state.rows,plan.start); state.ready=true; },
-      onSnapshotDiscard() { discards++; },
+      async onLiveStart({ markSnapshotApplied }) {
+        // This bounded synthetic fixture has unique integer keys. Validate
+        // duplicates within each source before merging the intentional overlap.
+        if (state.ready || plan.start) {
+          const staged = new Uint8Array(plan.end);
+          const history = new BoilStreamSnapshotConsumer(config.allowedOrigins[0]+'/stream/snapshot', {
+            fetch: pool.fetch, ownerRouting: { allowedOrigins: config.allowedOrigins },
+            getToken: () => config.token,
+            onSnapshotStart() { staged.fill(0); },
+            onSnapshot(table) {
+              for (const id of rowIndices(table.toArray(), staged, plan.end)) staged[id] = 1;
+            },
+            onSnapshotComplete() {
+              if (!state.ready) assert.equal(staged.reduce((a,b)=>a+b,0), plan.start);
+              for (let id=0; id<staged.length; id++) {
+                if (staged[id] && !state.seen[id]) { state.seen[id]=1; state.rows++; }
+              }
+              markSnapshotApplied();
+            },
+            onSnapshotDiscard() { discards++; },
+            onRefreshRequired() { refreshes++; },
+          });
+          await history.run();
+        }
+        state.ready=true;
+      },
       onRefreshRequired() { refreshes++; },
       async onBatch(table, _cursor, context) {
         if (context.serverTiming && deliveryStages.length < plan.batches * plan.subscriptions)
@@ -87,8 +110,8 @@ async function main() {
           await sleep(plan.slowMs);
         }
         // Even a concurrent close waits for this callback to commit its view;
-        // run() then returns the cursor corresponding to these exact rows.
-        try { await apply(state,table,true); }
+        // the marker identifies the source but never resumes history.
+        try { await apply(state,table); }
         catch(error) { captureFailure(error); throw error; }
       },
     });
@@ -128,7 +151,7 @@ async function main() {
       // and the POST share this same pool throughout the targeted reconnect.
       const state=states[0]; if (!state || (plan.slowMs && states.length===1)) return;
       state.restarting=true; state.consumer.close(); await state.run; check();
-      const cursor=state.consumer.cursor; assert.match(cursor,/^r1\./);
+      const cursor=state.consumer.cursor; if (cursor !== undefined) assert.match(cursor,/^l1\./);
       state.reconnects++; start(state,0,cursor); state.restarting=false;
     };
     const deadline=phaseStart+plan.durationMs;

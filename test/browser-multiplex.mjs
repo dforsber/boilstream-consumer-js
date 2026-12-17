@@ -27,6 +27,8 @@ async function until(predicate) {
   }
 }
 
+const identity = 'l1.'+'a'.repeat(32)+'.'+'1'.repeat(16)+'.'+'2'.repeat(16)+'.';
+const marker = n => identity+'0.'+String(n).padStart(16,'0');
 export async function multiplex(resources, t, name, engine, dir, pair) {
   const app = createServer(serveExample);
   const appOrigin = `http://127.0.0.1:${await listen(app)}`;
@@ -64,22 +66,21 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
       if (topic < 0) { respond(403, ''); return; }
       requests.push({ owner, topic, path: path.startsWith('/ingest/') ? '/ingest' : path,
         cursor: headers['last-event-id'], connection: stream.session.fixtureId, protocol: stream.session.alpnProtocol });
-      if (path === '/stream/v2/owner') {
+      if (path === '/stream/owner') {
         const route = topic === 1 && staleRoute ? 0 : owners[topic];
         if (topic === 1) staleRoute = false;
         respond(200, JSON.stringify({ protocol: 'boilstream-http-stream-route-v1', endpoint: endpoints[route] }),
           { 'content-type': 'application/json' });
       } else if (owners[topic] !== owner) {
         respond(421, JSON.stringify({ error: 'wrong_owner' }), { 'content-type': 'application/json' });
-      } else if (path === '/stream/v2') {
-        respond(200, undefined, binaryHeaders);
+      } else if (path === '/stream/v3') {
+        respond(200, undefined, { ...binaryHeaders, 'x-boilstream-stream-version':'3' });
         live.set(topic, { stream, owner });
         maximum[owner] = Math.max(maximum[owner], [...live.values()].filter(value => value.owner === owner).length);
         stream.once('close', () => { if (live.get(topic)?.stream === stream) live.delete(topic); });
-        stream.write(frame('schema', schema, headers['last-event-id']));
-        if (!headers['last-event-id']) {
-          stream.write(Buffer.concat([frame('snapshot', encode([topic])), frame('snapshot-complete', '{}', `r1.base${topic}`)]));
-        }
+        stream.write(frame('live-ready', null, identity+'3.0000000000000000'));
+        stream.write(frame('schema', schema));
+        if (!headers['last-event-id']) stream.write(frame('batch', encode([topic]), marker(1)));
       } else if (path.startsWith('/ingest/')) {
         const chunks = [];
         stream.on('data', chunk => chunks.push(chunk));
@@ -88,7 +89,7 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
           admitted.push({ topic, rows });
           const target = live.get(topic);
           if (!target) { respond(503, 'subscriber closed'); return; }
-          target.stream.write(frame('batch', bytes.toString('base64'), `r1.live${topic}`));
+          target.stream.write(frame('batch', bytes.toString('base64'), marker(2)));
           respond(200, JSON.stringify({ rows: rows.length }), { 'content-type': 'application/json' });
         });
       } else respond(404, '');
@@ -105,22 +106,24 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
   page.on('pageerror', error => pageErrors.push(error.message));
   await page.goto(appOrigin);
   await page.evaluate(async ({ endpoints, tokens }) => {
-    const { BoilStreamSubscriptions, BoilStreamSnapshotConsumer } = await import('/src/index.js');
-    const state = window.fixture = { rows: [[], [], []], snapshots: [0, 0, 0], consumers: [], errors: [], discards: 0, refreshes: 0 };
+    const { BoilStreamSubscriptions, BoilStreamLiveConsumer } = await import('/src/index.js');
+    const state = window.fixture = { rows: [[], [], []], starts: [0, 0, 0], consumers: [], errors: [], discards: 0, refreshes: 0 };
     state.manager = new BoilStreamSubscriptions({
       subscription(topic) {
         const index = Number(topic);
-        return { url: `${endpoints[0]}/stream/v2`, options: {
+        return { url: `${endpoints[0]}/stream/v3`, options: {
           getToken: () => tokens[index], ownerRouting: { allowedOrigins: endpoints },
-          onSnapshotStart() { state.snapshots[index]++; },
-          onSnapshot(table) { state.rows[index].push(...table.getChild('value')); },
-          onSnapshotComplete() {}, onSnapshotDiscard() { state.discards++; },
+          mode: 'live',
+          onLiveStart({ historyIncluded }) {
+            if (historyIncluded) throw new Error('unexpected history');
+            state.starts[index]++;
+          },
           onRefreshRequired() { state.refreshes++; },
           async onBatch(table) { await Promise.resolve(); state.rows[index].push(...table.getChild('value')); },
           retryMinMs: 10, retryMaxMs: 20, maxRetries: 5, ioTimeoutMs: 10000,
         } };
       },
-      createConsumer(url, options) { const consumer = new BoilStreamSnapshotConsumer(url, options); state.consumers.push(consumer); return consumer; },
+      createConsumer(url, options) { const consumer = new BoilStreamLiveConsumer(url, options); state.consumers.push(consumer); return consumer; },
       onError(topic, error) { state.errors.push({ topic, code: error.code }); },
     });
     state.manager.set({ principal: 'fixture', generation: 1, topics: ['0', '1', '2'] });
@@ -137,7 +140,7 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
       return response.json();
     }, { endpoint: `${endpoints[owners[topic]]}/ingest/${writeTokens[topic]}`, bytes: [...encode([10 + topic])] });
     assert.deepEqual(ack, { rows: 1 });
-    await page.waitForFunction(topic => window.fixture.consumers[topic].cursor === `r1.live${topic}`, topic);
+    await page.waitForFunction(({ topic, expected }) => window.fixture.consumers[topic].cursor === expected, { topic, expected: marker(2) });
   };
   await post(0);
   await page.evaluate(() => window.fixture.manager.set({ principal: 'fixture', generation: 1, topics: ['1', '2'] }));
@@ -151,23 +154,23 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
   const result = await page.evaluate(async () => {
     const state = window.fixture;
     await state.manager.close();
-    return { rows: state.rows, snapshots: state.snapshots, errors: state.errors, discards: state.discards,
+    return { rows: state.rows, starts: state.starts, errors: state.errors, discards: state.discards,
       refreshes: state.refreshes, cursors: state.consumers.map(c => c.cursor) };
   });
   await until(() => live.size === 0);
-  assert.deepEqual(result, { rows: [[0, 10], [1, 11], [2, 12]], snapshots: [1, 1, 1], errors: [], discards: 0,
-    refreshes: 0, cursors: ['r1.live0', 'r1.live1', 'r1.live2'] });
+  assert.deepEqual(result, { rows: [[0, 10], [1, 11], [2, 12]], starts: [1, 2, 1], errors: [], discards: 0,
+    refreshes: 0, cursors: [marker(2), marker(2), marker(2)] });
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(admitted, [0, 1, 2].map(topic => ({ topic, rows: [10 + topic] })));
   assert.deepEqual(maximum, [2, 2]);
   assert.ok(requests.every(request => request.protocol === 'h2'));
-  const resumed = requests.filter(request => request.topic === 1 && request.path === '/stream/v2' && request.cursor);
+  const resumed = requests.filter(request => request.topic === 1 && request.path === '/stream/v3' && request.cursor);
   assert.ok(resumed.some(request => request.owner === 0), 'stale owner was refused');
-  assert.ok(resumed.some(request => request.owner === 1), 'new owner received resumed stream');
-  assert.ok(resumed.every(request => request.cursor === 'r1.base1'), 'owner recovery preserved applied cursor');
+  assert.ok(resumed.some(request => request.owner === 1), 'new owner received new subscription');
+  assert.ok(resumed.every(request => request.cursor === marker(1)), 'owner recovery preserved applied cursor');
   const mixedConnections = [0, 1].map(owner => {
     const matching = requests.filter(request => request.owner === owner);
-    const streams = new Set(matching.filter(request => request.path === '/stream/v2').map(request => request.connection));
+    const streams = new Set(matching.filter(request => request.path === '/stream/v3').map(request => request.connection));
     return new Set(matching.filter(request => request.path === '/ingest' && streams.has(request.connection)).map(request => request.connection)).size;
   });
   t.diagnostic(`${name}: initial owner sockets ${initialConnections.join('/')}, cumulative after recovery ${connectionCounts.join('/')}, sockets sharing SSE/POST ${mixedConnections.join('/')}; all requests H2`);

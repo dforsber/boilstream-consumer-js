@@ -73,7 +73,7 @@ test('live timing has its own partition and never needs catalog publication cloc
 
 test('snapshot consumers cannot silently select immediate live', () => {
   assert.throws(()=>new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v3',options({})),{code:'invalid_endpoint'});
-  assert.throws(()=>new BoilStreamLiveConsumer('https://owner.invalid/stream/v2',options({})),{code:'invalid_endpoint'});
+  assert.throws(()=>new BoilStreamLiveConsumer('https://owner.invalid/stream/snapshot',options({})),{code:'invalid_endpoint'});
 });
 
 function historyCursor(ranges, topic = 1n) {
@@ -124,7 +124,7 @@ test('snapshot completion exposes optional server binding without breaking older
   for (const binding of [undefined, ready]) {
     let client, completed = false;
     const wire = bytes(['schema', schema], ['snapshot', data], ['snapshot-complete', null, cursor]);
-    client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2', {
+    client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', {
       getToken: () => 'a'.repeat(64), maxRetries: 0,
       fetch: async () => {
         const res = response(wire, 17, '1');
@@ -140,4 +140,30 @@ test('snapshot completion exposes optional server binding without breaking older
     });
     await client.run(); assert.equal(completed, true);
   }
+});
+
+test('retired subscriptions cannot trigger fallback or leak credentials', () => {
+  for (const suffix of ['v2', 'v2/owner']) {
+    assert.throws(() => new BoilStreamSnapshotConsumer('https://owner.invalid/stream/' + suffix, {
+      getToken: () => assert.fail('requested token'), onSnapshotStart(){}, onSnapshot(){},
+      onSnapshotComplete(){}, onSnapshotDiscard(){}, onBatch(){}, onRefreshRequired(){},
+    }), {code: 'invalid_endpoint'});
+  }
+});
+
+test('one finite read stops at the sealed cut without opening a second tail', async () => {
+  const cursor = historyCursor([[0, 7n, 7n]]);
+  const wire = bytes(['schema', schema], ['snapshot', data], ['snapshot-complete', null, cursor]);
+  let requests = 0, applied = 0;
+  const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', {
+    getToken: () => 'a'.repeat(64), maxRetries: 0,
+    fetch: async () => { requests++; return response(wire, 17, '1'); },
+    onSnapshotStart(){}, onSnapshot(){}, onSnapshotDiscard(){assert.fail('complete read discarded');},
+    onRefreshRequired(){assert.fail('unexpected refresh');},
+    onSnapshotComplete(id){ assert.equal(id, cursor); applied++; }
+  });
+  await client.run();
+  assert.equal(requests, 1);
+  assert.equal(applied, 1);
+  assert.equal(client.cursor, cursor);
 });
