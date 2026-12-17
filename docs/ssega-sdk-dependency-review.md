@@ -1,3 +1,5 @@
+> Historical review of the retired URL-token client. See the README for V3.
+
 # SSEGA.5 dependency and legacy SDK deliverable — 2026-11-07
 
 This is a usable legacy-protocol maintenance deliverable, not SSE GA or npm

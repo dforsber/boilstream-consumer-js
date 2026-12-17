@@ -1,3 +1,5 @@
+> Historical review of the retired URL-token client. See the README for V3.
+
 # Opaque replay cursor SDK review
 
 This change preserves SSE IDs as strings in `onBatch(table, cursor)` and exposes the exact readiness/baseline ID through `onSchema(schema, cursor)`. A `refresh-required` event closes the connection before parsing its body or invoking application code. Even malformed terminal data invokes the generic refresh callback and reports its error. Existing callbacks taking only the schema remain compatible; numeric batch-cursor consumers must change to strings.

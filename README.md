@@ -1,6 +1,6 @@
 # boilstream-consumer
 
-Real-time Arrow data streaming for browsers and Node.js via Server-Sent Events (SSE).
+Real-time Arrow data streaming for browsers and Node.js using binary Arrow or Server-Sent Events (SSE).
 
 Use `BoilStreamLiveConsumer` for immediate updates on `/stream/v3`.
 Use `BoilStreamSnapshotConsumer` for a separate, finite read on `/stream/snapshot`.
@@ -34,66 +34,26 @@ use bounded transactional storage such as IndexedDB for a real application.
 Tokens stay in memory and Authorization headers, never page URLs or browser storage.
 Supply a new token manually when needed; this demo does not implement your login flow.
 
-## Legacy live-only examples
-
-These examples use `/stream/{token}` and do not supply existing snapshot rows.
-EventSource callbacks must be synchronous; use the live client for awaited application commits.
-
-### Node.js
+## Subscribe from Node.js or a browser
 
 ```js
-import { BoilStreamConsumer } from "boilstream-consumer";
-import { EventSource } from "eventsource";
+import { BoilStreamLiveConsumer } from "boilstream-consumer";
 
-const consumer = new BoilStreamConsumer("https://host:8443/stream/<token>", {
-  onSchema: (schema, cursor) => console.log("Ready:", cursor, schema.fields.map(f => f.name)),
-  onBatch: (table, cursor) => console.log(`Cursor ${cursor}: ${table.numRows} rows`),
-  onError: (err) => console.error(err),
-  onRefreshRequired: ({ reason }) => console.log("Refresh the snapshot:", reason),
-  EventSource, // required in Node.js
+const live = new BoilStreamLiveConsumer("https://host:8443/stream/v3", {
+  getToken: () => credentials.streamToken(),
+  onLiveStart(info) { history.startInBackground(info); },
+  async onBatch(table, marker) { await view.applyByEventId(table, marker); },
+  onRefreshRequired() { view.invalidate(); },
 });
-
-// Later: disconnect
-consumer.close();
+await live.run();
 ```
 
-### Browser
-
-```js
-import { BoilStreamConsumer } from "boilstream-consumer";
-
-const consumer = new BoilStreamConsumer("https://host:8443/stream/<token>", {
-  onSchema: (schema, cursor) => console.log("Ready:", cursor, schema.fields.map(f => f.name)),
-  onBatch: (table, cursor) => console.log(`Cursor ${cursor}: ${table.numRows} rows`),
-  onError: (err) => console.error(err),
-  onRefreshRequired: ({ reason }) => console.log("Refresh the snapshot:", reason),
-  // Native EventSource is used automatically in browsers
-});
-```
-
-The browser demo above uses Fetch; these EventSource snippets are legacy only.
-
-## API
-
-### `new BoilStreamConsumer(url, options)`
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `url` | `string` | SSE endpoint URL (`https://host/stream/<token>`) |
-| `options.onSchema` | `Function` | Called with `(Schema, cursor: string)` on schema/readiness events |
-| `options.onBatch` | `Function` | Called with `(Table, cursor: string)` on complete batch events |
-| `options.onHeartbeat` | `Function` | Called on heartbeat events |
-| `options.onError` | `Function` | Called with connection, decode, malformed-control or callback errors; decode errors close the stream |
-| `options.onRefreshRequired` | `Function` | Called with `{ reason: "refresh_required" }` after the stream closes |
-| `options.EventSource` | `class` | EventSource implementation (required in Node.js) |
-
-### `consumer.schema`
-
-Current schema (`null` until first schema event).
-
-### `consumer.close()`
-
-Disconnect from the SSE stream.
+Supply the credential provider and the view and history callbacks. Launch history
+without blocking live delivery. Keep its results scoped to the current identity
+and generation. Abort both operations on sign-out. Use `live.close()` to stop.
+The SDK awaits batch application before recording a marker. A rejected callback
+or a malformed batch invalidates that generation. A reconnect always needs an
+independent history check, even when the previous marker was accepted.
 
 ### `decodeArrowIPC(base64Data)`
 
@@ -104,23 +64,6 @@ import { decodeArrowIPC } from "boilstream-consumer";
 const table = decodeArrowIPC(base64String);
 ```
 
-## SSE Event Types
-
-| Event | Data | Description |
-|-------|------|-------------|
-| `schema` | Base64 Arrow IPC | Table schema (sent on connect and schema changes) |
-| `batch` | Base64 Arrow IPC | Complete logical batch with opaque `lastEventId` for resume |
-| `heartbeat` | empty | Keep-alive signal |
-| `refresh-required` | `{"reason":"refresh_required"}` | Terminal; no new ID; SDK closes before invoking callbacks |
-
-## Cursor and refresh behavior
-
-`onSchema(schema, cursor)` exposes the initial snapshot baseline; `onBatch(table, cursor)` exposes the cursor for the complete decoded batch. IDs such as `r1.…` are versioned, opaque strings, not sequence numbers. Never use `Number`, compare their order, or manufacture a successor. The SDK preserves the EventSource ID exactly, including an empty string if an event has no ID. Existing one-argument schema callbacks continue to work; applications that expected a numeric second argument to `onBatch` must update it to a string.
-
-On `refresh-required`, the SDK closes **before** parsing or invoking application code, even if the control body is malformed or the callback throws. `onRefreshRequired` still receives the generic refresh reason on malformed input; `onError` also receives the parsing/validation error. Events queued before closure are ignored. Obtain a fresh canonical snapshot and start a new subscription according to your application's reconciliation flow; do not blindly retry the rejected cursor. As with any network protocol, connection loss can prevent delivery of the terminal event.
-
-Arrow decode failures also close before `onError`: EventSource may already have advanced its internal ID, so continuing could silently skip unread rows. These failures require snapshot refresh. Exceptions thrown by schema/batch callbacks also close the stream before `onError`; the application must refresh. These callbacks must finish synchronously. Returning a Promise closes the stream because EventSource cannot wait for application acknowledgement. Ordinary network errors retain EventSource's automatic retry behavior.
-
 ## Focused tests
 
 ```sh
@@ -130,37 +73,20 @@ npm run test:integration
 npm audit
 ```
 
-These tests use the actual SDK and Arrow IPC decoder with controlled EventSource delivery. They cover exact IDs, decoded duplicate rows, terminal/malformed controls, queued events, decoder failures and callback errors without a running server. `npm test` remains the separately configured live-server integration test; unit success does not qualify that integration.
-
-TypeScript declarations are included. `test/types.test.ts` checks both browser and Node EventSource constructors and rejects assigning a cursor to a number.
+The TLS tests exercise fragmented delivery, reconnect markers, failed callbacks
+and certificate verification. Browser fixtures run the same SDK in Chromium,
+Firefox and WebKit. Run `npm test` separately with a configured live server.
+TypeScript declarations are included.
 
 ## Dependencies
 
-- [`@uwdata/flechette`](https://github.com/uwdata/flechette) — Arrow IPC decoding
-- [`eventsource`](https://github.com/EventSource/eventsource) — Node.js EventSource polyfill
+Use `npm ci` for the pinned Flechette decoder and eventsource-parser text parser.
+Both clients use Fetch with header credentials and bounded retries. Prefer
+binary Arrow to avoid base64 inflation and decoding.
 
 ## License
 
 MIT
-
-## Production status and dependency policy
-
-`BoilStreamConsumer` uses the legacy live-only endpoint. A schema cursor is a live
-baseline, **not a delivered initial snapshot**. Separately querying a snapshot
-and opening this endpoint does not guarantee a gap-free handoff. Do not claim
-exactly-once delivery or durable application acknowledgements.
-
-Dependencies are pinned with a committed lockfile: EventSource 5.1.4,
-flechette 2.7.1 and Playwright 1.65.0 (checked 2026-11-07). Use `npm ci` for
-repeatable qualification. The Fetch client directly pins eventsource-parser 4.1.3.
-The TLS transport tests use the actual installed EventSource and Arrow decoder,
-a temporary trusted test CA, fragmented socket delivery, reconnect IDs and
-terminal failures. They also prove an untrusted certificate is rejected. They
-do not qualify server authorization, the production proxy, or real browsers.
-
-Both Fetch clients use header credentials and bounded retries. Prefer binary
-Arrow to avoid base64 inflation and decoding. Analytical reads belong on the
-query interface.
 
 ### Exact Arrow values
 

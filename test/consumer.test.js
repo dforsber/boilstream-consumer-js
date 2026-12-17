@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * BoilStreamConsumer SDK Integration Test
+ * BoilStreamLiveConsumer SDK Integration Test
  *
  * Requires a running BoilStream server with valid tokens.
  *
@@ -11,9 +11,8 @@
  *   node test/consumer.test.js
  */
 
-import { BoilStreamConsumer } from "boilstream-consumer";
+import { BoilStreamLiveConsumer } from "boilstream-consumer";
 import { tableFromColumns, columnFromArray, utf8, tableToIPC } from "@uwdata/flechette";
-import { EventSource } from "eventsource";
 
 const STREAM_TOKEN = process.env.STREAM_TOKEN;
 const INGEST_TOKEN = process.env.INGEST_TOKEN;
@@ -48,7 +47,7 @@ async function ingestTestData() {
 }
 
 async function runTest() {
-  console.log("\n=== BoilStreamConsumer SDK Integration Test ===\n");
+  console.log("\n=== BoilStreamLiveConsumer SDK Integration Test ===\n");
 
   let schemaReceived = false;
   let batchCount = 0;
@@ -59,20 +58,23 @@ async function runTest() {
     resolve = r;
   });
 
-  const consumer = new BoilStreamConsumer(
-    `${SERVER_URL}/stream/${STREAM_TOKEN}`,
+  const ready = Promise.withResolvers();
+  const consumer = new BoilStreamLiveConsumer(
+    `${SERVER_URL}/stream/v3`,
     {
-      onSchema: (schema, cursor) => {
-        if (typeof cursor !== "string" || !cursor.startsWith("r1.")) cursorErrors.push("Schema lacks opaque baseline cursor");
+      getToken: () => STREAM_TOKEN,
+      onLiveStart: () => ready.resolve(),
+      onRefreshRequired: () => {},
+      onSchema: (schema) => {
         schemaReceived = true;
         const fieldNames = schema?.fields?.map?.((f) => f.name) ?? schema;
         console.log("  Schema received:", fieldNames);
       },
       onBatch: (table, cursor) => {
-        if (typeof cursor !== "string" || !cursor.startsWith("r1.")) cursorErrors.push("Batch lacks opaque cursor");
+        if (typeof cursor !== "string" || (!cursor.startsWith("l1.") && !cursor.startsWith("g1l."))) cursorErrors.push("Batch lacks opaque cursor");
         batchCount++;
         totalRows += table.numRows;
-        console.log(`  Cursor ${cursor}: ${table.numRows} rows`);
+        console.log(`  Received ${table.numRows} rows`);
         // Print first few values for debugging
         for (const col of table.schema.fields) {
           const arr = table.getChild(col.name);
@@ -89,32 +91,22 @@ async function runTest() {
       onHeartbeat: () => {
         console.log("  Heartbeat");
       },
-      onError: (err) => {
-        // EventSource fires error on initial connect attempt too; ignore non-fatal
-        if (err?.status !== undefined) {
-          console.error("  SSE error:", err.status, err.message);
-        }
-      },
-      EventSource,
     },
   );
-
-  // Wait for consumer to register, then ingest data
-  console.log("  Waiting for consumer registration...");
-  await new Promise((r) => setTimeout(r, 2000));
-
-  console.log("  Ingesting test data...");
-  await ingestTestData();
-
-  // Wait for batch events (up to 15s)
-  console.log("  Waiting for SSE events...\n");
-  const timeout = new Promise((_, reject) =>
-    setTimeout(() => reject(new Error("Timeout: no batch events in 15s")), 15000),
-  );
-  await Promise.race([done, timeout]);
-
-  consumer.close();
-
+  const running = consumer.run();
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Timeout awaiting admission and data")), 15000);
+  });
+  try {
+    await Promise.race([ready.promise, running, timeout]);
+    await Promise.race([ingestTestData(), running, timeout]);
+    await Promise.race([done, running, timeout]);
+  } finally {
+    clearTimeout(timer);
+    consumer.close();
+    await running;
+  }
   console.log("\n=== Results ===");
   console.log(`  Schema received: ${schemaReceived}`);
   console.log(`  Batch events:    ${batchCount}`);
