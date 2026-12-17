@@ -30,7 +30,7 @@ export async function immediateLive(page, endpoint, bad, good, historical) {
     });
     try { await stale.run(); } catch (error) { staleError = error.code; }
     let historyRows = [], coveredLive;
-    const history = new BoilStreamSnapshotConsumer(endpoint.replace('/stream/v3', '/stream/v2'), {
+    const history = new BoilStreamSnapshotConsumer(endpoint.replace('/stream/v3', '/stream/snapshot'), {
       getToken: () => good, maxRetries: 0, onSnapshotStart() {},
       onSnapshot(table) { historyRows.push(...rows(table)); },
       onSnapshotComplete(historyCursor, context) {

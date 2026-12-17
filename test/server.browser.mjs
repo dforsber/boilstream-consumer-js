@@ -51,7 +51,7 @@ const requests = [], preflights = [], responses = [], sessions = new Set();
 // Leave time for child/native cleanup inside the server fixture's 45-second bound.
 const deadline = setTimeout(() => { void browser?.close(); upstream?.destroy(); }, 25000);
 const proxy = createServer((req, res) => {
-  if (req.url !== '/stream/v2' || !['GET', 'OPTIONS'].includes(req.method)) { res.writeHead(404); res.end(); return; }
+  if (!['/stream/snapshot', '/stream/v3'].includes(req.url) || !['GET', 'OPTIONS'].includes(req.method)) { res.writeHead(404); res.end(); return; }
   const headers = { ':method': req.method, ':path': req.url };
   for (const name of ['origin', 'authorization', 'last-event-id', 'accept', 'access-control-request-method', 'access-control-request-headers']) {
     if (req.headers[name] !== undefined) headers[name] = req.headers[name];
@@ -116,8 +116,8 @@ try {
   assert.equal(upstream.socket.authorized, true);
   upstream.on('error', () => {}); // Individual streams surface failures to the SDK.
   const origin = await listen(app, config.appPort);
-  const proxyEndpoint = (await listen(proxy)) + '/stream/v2';
-  const endpoint = config.suite === 'live' ? config.endpoint.replace('/stream/v2', '/stream/v3') : direct ? config.endpoint : proxyEndpoint;
+  const proxyEndpoint = (await listen(proxy)) + '/stream/snapshot';
+  const endpoint = config.suite === 'live' ? config.endpoint.replace('/stream/snapshot', '/stream/v3') : direct ? config.endpoint : proxyEndpoint;
   const expected = [null, '11', '11', '9007199254740993'];
   let checks = 0;
   assert.ok(['chromium', 'firefox', 'webkit'].includes(config.browser));
@@ -131,7 +131,7 @@ try {
     const page = await browser.newPage();
     const errors = [], observations = [];
     if (direct) page.on('request', request => {
-      if (request.url() !== endpoint || request.method() !== 'GET') return;
+      if (![endpoint, endpoint.replace('/stream/snapshot', '/stream/v3')].includes(request.url()) || request.method() !== 'GET') return;
       observations.push(request.allHeaders().then(headers => requests.push({
         cursor: headers['last-event-id'],
         credential: headers.authorization === `Bearer ${config.good}` ? 'good' : 'bad',
@@ -157,14 +157,14 @@ try {
       const { recovery } = await import('./server.recovery.mjs');
       checks = await recovery(page, endpoint, config.good, requests, setFault);
       assert.deepEqual(errors, []);
-      process.stderr.write(`${name} ${version(browser)}: disconnect replay, retry exhaustion, stalled proxy, disposal PASS\n`);
+      process.stderr.write(`${name} ${version(browser)}: disconnect recovery, retry exhaustion, stalled proxy, disposal PASS\n`);
       await browser.close(); browser = undefined;
       continue;
     }
     interruptSnapshot = !direct;
     const requestStart = requests.length;
     const result = await page.evaluate(async ({ endpoint, bad, good }) => {
-      const { BoilStreamSnapshotConsumer } = await import('/src/index.js');
+      const { BoilStreamSnapshotConsumer, BoilStreamLiveConsumer, createLiveHistoryCoverage } = await import('/src/index.js');
       const rows = table => [...table.getChild('v')].map(value => value === null ? null : String(value));
       let staged = [], active = [], starts = 0, discards = 0, refreshed = 0, renewed = false;
       const renewals = [];
@@ -182,26 +182,34 @@ try {
       });
       await snapshot.run();
       const cut = snapshot.cursor;
-      let inserted = false, liveRows = [], cursorDuringCommit;
-      const live = new BoilStreamSnapshotConsumer(endpoint, { ...defaults, cursor: cut,
-        async onSchema() { if (!inserted) { inserted = true; await window.appendNative(); } },
-        async onBatch(table) { cursorDuringCommit = live.cursor; await Promise.resolve(); liveRows.push(...rows(table)); live.close(); },
+      let liveRows = [], cursorDuringCommit;
+      const live = new BoilStreamLiveConsumer(endpoint.replace('/stream/snapshot', '/stream/v3'), {
+        ...defaults, onLiveStart: () => window.appendNative(),
+        async onBatch(table) {
+          cursorDuringCommit = live.cursor;
+          await Promise.resolve();
+          liveRows.push(...rows(table));
+          live.close();
+        },
       });
       await live.run();
       let applicationError, rejectedRows = [], failures = 0;
-      const rejected = new BoilStreamSnapshotConsumer(endpoint, { ...defaults, cursor: cut,
-        async onBatch(table) { rejectedRows.push(...rows(table)); await Promise.resolve(); throw new Error('fixture application failure'); },
+      const rejected = new BoilStreamSnapshotConsumer(endpoint, { ...defaults,
+        onSnapshot(table) { rejectedRows.push(...rows(table)); },
+        async onSnapshotComplete() { await Promise.resolve(); throw new Error('fixture application failure'); },
         onRefreshRequired() { failures++; },
       });
       try { await rejected.run(); } catch (error) { applicationError = error.code; }
-      let replayRows = [], snapshotOnResume = 0;
-      const resume = new BoilStreamSnapshotConsumer(endpoint, { ...defaults, cursor: cut,
-        onSnapshotStart() { snapshotOnResume++; },
-        async onBatch(table) { await Promise.resolve(); replayRows.push(...rows(table)); resume.close(); },
+      let replayRows = [], covered;
+      const recovery = new BoilStreamSnapshotConsumer(endpoint, { ...defaults,
+        onSnapshot(table) { replayRows.push(...rows(table)); },
+        onSnapshotComplete(receipt, context) {
+          covered = createLiveHistoryCoverage(receipt, context.liveIdentity)(live.cursor);
+        },
       });
-      await resume.run();
+      await recovery.run();
       return { active, starts, discards, renewals, refreshed, cut, liveRows, liveCursor: live.cursor, cursorDuringCommit,
-        applicationError, rejectedRows, rejectedCursor: rejected.cursor, failures, replayRows, resumeCursor: resume.cursor, snapshotOnResume };
+        applicationError, rejectedRows, rejectedCursor: rejected.cursor, failures, replayRows, receipt: recovery.cursor, covered };
     }, { endpoint, bad: config.bad, good: config.good });
     await Promise.all(observations);
     assert.deepEqual(errors, []);
@@ -210,16 +218,17 @@ try {
     assert.deepEqual(result.renewals, direct ? [false, true] : [false, true, false]);
     assert.equal(result.refreshed, 0); assert.match(result.cut, /^r1\./);
     assert.deepEqual(result.liveRows, [String(value)]);
-    assert.equal(result.cursorDuringCommit, result.cut);
-    assert.notEqual(result.liveCursor, result.cut);
+    assert.equal(result.cursorDuringCommit, undefined);
+    assert.match(result.liveCursor, /^l1\./);
     assert.equal(result.applicationError, 'application_failed');
-    assert.deepEqual(result.rejectedRows, [String(value)]);
+    const committed = [...expected, String(value)].sort();
+    assert.deepEqual(result.rejectedRows.sort(), committed);
     assert.equal(result.rejectedCursor, undefined); assert.equal(result.failures, 1);
-    assert.deepEqual(result.replayRows, [String(value)]);
-    assert.equal(result.resumeCursor, result.liveCursor); assert.equal(result.snapshotOnResume, 0);
+    assert.deepEqual(result.replayRows.sort(), committed);
+    assert.notEqual(result.receipt, result.cut); assert.equal(result.covered, true);
     const seen = requests.slice(requestStart);
     assert.deepEqual(seen.map(request => request.credential), direct ? ['bad', 'good', 'good', 'good', 'good'] : ['bad', 'good', 'good', 'good', 'good', 'good']);
-    assert.deepEqual(seen.map(request => request.cursor), direct ? [undefined, undefined, result.cut, result.cut, result.cut] : [undefined, undefined, undefined, result.cut, result.cut, result.cut]);
+    assert.ok(seen.every(request => request.cursor === undefined));
     assert.ok(seen.every(request => request.origin === origin));
     // Browsers may cache every header permitted by the first response (WebKit),
     // or preflight again when Last-Event-ID is first used (Chromium/Firefox).
@@ -230,7 +239,7 @@ try {
         response.allowed.split(',').map(value => value.trim()).includes('last-event-id')));
     }
     checks += 4; expected.push(String(value));
-    process.stderr.write(`${name} ${version(browser)}: snapshot restart/renewal, live commit, app failure, replay PASS\n`);
+    process.stderr.write(`${name} ${version(browser)}: snapshot restart/renewal, live delivery, app failure, finite recovery PASS\n`);
     await browser.close(); browser = undefined;
   }
   assert.equal(interrupted, direct ? 0 : config.suite === 'recovery' ? 4 : 1);

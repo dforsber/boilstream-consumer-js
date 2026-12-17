@@ -23,67 +23,74 @@ export async function recovery(page, endpoint, token, requests, setFault) {
   assert.deepEqual(baseline.rows.slice().sort(), [null, '11', '11', '9007199254740993'].sort());
   assert.match(baseline.cursor, /^r1\./);
 
-  // Disconnect after the real resume schema but before any row acknowledgment.
-  // Commit a native row while that connection is lost, then require exact replay.
+  // Cut the finite response after schema. Insert while the stream is down.
+  // Recovery must discard the provisional state and include the new row,
+  // even when nothing else arrives on the live channel.
   let start = requests.length;
   setFault('disconnect-schema');
-  const recovered = await page.evaluate(async ({ endpoint, cursor }) => {
-    let inserted = false, schemas = 0, snapshots = 0, refreshed = 0, duringCommit;
-    const rows = [];
-    const c = new window.Consumer(endpoint, { ...window.options, cursor,
-      onSnapshotStart() { snapshots++; }, onRefreshRequired() { refreshed++; },
-      async onSchema() { schemas++; if (!inserted) { inserted = true; await window.appendNative(); } },
-      async onBatch(table) {
-        duringCommit = c.cursor;
-        await Promise.resolve();
-        rows.push(...[...table.getChild('v')].map(String)); c.close();
-      },
+  const recovered = await page.evaluate(async endpoint => {
+    let schemas = 0, snapshots = 0, discards = 0, refreshed = 0, duringCommit;
+    let rows = [];
+    const c = new window.Consumer(endpoint, { ...window.options,
+      onSnapshotStart() { snapshots++; rows = []; }, onRefreshRequired() { refreshed++; },
+      onSchema() { schemas++; },
+      async onSnapshotDiscard() { discards++; await window.appendNative(); },
+      onSnapshot(table) { rows.push(...[...table.getChild('v')].map(v => v === null ? null : String(v))); },
+      async onSnapshotComplete() { duringCommit = c.cursor; await Promise.resolve(); },
     });
     await c.run();
-    return { rows, cursor: c.cursor, schemas, snapshots, refreshed, duringCommit };
-  }, { endpoint, cursor: baseline.cursor });
-  assert.deepEqual(recovered.rows, ['23']);
-  assert.equal(recovered.schemas, 2); assert.equal(recovered.snapshots, 0); assert.equal(recovered.refreshed, 0);
-  assert.equal(recovered.duringCommit, baseline.cursor);
+    return { rows, cursor: c.cursor, schemas, snapshots, discards, refreshed, duringCommit };
+  }, endpoint);
+  assert.deepEqual(recovered.rows.sort(), [...baseline.rows, '23'].sort());
+  assert.equal(recovered.schemas, 2); assert.equal(recovered.snapshots, 2);
+  assert.equal(recovered.discards, 1); assert.equal(recovered.refreshed, 0);
+  assert.equal(recovered.duringCommit, undefined);
   assert.notEqual(recovered.cursor, baseline.cursor);
-  assert.deepEqual(requests.slice(start).map(r => r.cursor), [baseline.cursor, baseline.cursor]);
+  assert.deepEqual(requests.slice(start).map(r => r.cursor), [undefined, undefined]);
 
   // Both transport loss and a proxy that flushes headers but buffers the entire
   // body must exhaust a fixed retry budget. Neither may reset it on each schema.
   for (const fault of ['disconnect-schema-always', 'stall-body']) {
     start = requests.length;
     setFault(fault);
-    const exhausted = await page.evaluate(async ({ endpoint, cursor, stall }) => {
-      let tokens = 0, schemas = 0, snapshots = 0, rows = 0, refreshed = 0, error;
-      const c = new window.Consumer(endpoint, { ...window.options, cursor, ioTimeoutMs: stall ? 200 : 2000,
+    const exhausted = await page.evaluate(async ({ endpoint, stall }) => {
+      let tokens = 0, schemas = 0, snapshots = 0, discards = 0, rows = 0, refreshed = 0, error;
+      const c = new window.Consumer(endpoint, { ...window.options, ioTimeoutMs: stall ? 200 : 2000,
         getToken: args => { tokens++; return window.options.getToken(args); },
-        onSchema() { schemas++; }, onSnapshotStart() { snapshots++; }, onBatch(table) { rows += table.numRows; },
+        onSchema() { schemas++; }, onSnapshotStart() { snapshots++; }, onSnapshotDiscard() { discards++; }, onSnapshot(table) { rows += table.numRows; },
         onRefreshRequired() { refreshed++; },
       });
       try { await c.run(); } catch (e) { error = e.code; }
-      return { tokens, schemas, snapshots, rows, refreshed, error, cursor: c.cursor };
-    }, { endpoint, cursor: recovered.cursor, stall: fault === 'stall-body' });
-    assert.deepEqual(exhausted, { tokens: 3, schemas: fault === 'stall-body' ? 0 : 3, snapshots: 0, rows: 0, refreshed: 0, error: 'retry_exhausted', cursor: recovered.cursor });
-    assert.deepEqual(requests.slice(start).map(r => r.cursor), Array(3).fill(recovered.cursor));
+      return { tokens, schemas, snapshots, discards, rows, refreshed, error, cursor: c.cursor };
+    }, { endpoint, stall: fault === 'stall-body' });
+    // A browser may withhold the response until its first byte. On a
+    // body stall, only attempts whose headers became visible can stage.
+    const { snapshots, discards, ...outcome } = exhausted;
+    if (fault === 'stall-body') assert.ok(snapshots >= 0 && snapshots <= 3);
+    else assert.equal(snapshots, 3);
+    assert.equal(discards, snapshots, 'every provisional read must be discarded');
+    assert.deepEqual(outcome, { tokens: 3, schemas: fault === 'stall-body' ? 0 : 3,
+      rows: 0, refreshed: 0, error: 'retry_exhausted', cursor: undefined });
+    assert.deepEqual(requests.slice(start).map(r => r.cursor), Array(3).fill(undefined));
   }
 
-  // Return to a healthy route and dispose an idle resumed consumer inside its
-  // awaited callback. Cancellation must settle run(), keep its applied cursor,
-  // suppress further work and release the actual server registration.
+  // Close the live subscription from its first awaited callback while idle.
   start = requests.length;
   setFault('none');
-  const disposed = await page.evaluate(async ({ endpoint, cursor }) => {
-    let schemas = 0, rows = 0, refreshed = 0, tokens = 0;
-    const c = new window.Consumer(endpoint, { ...window.options, cursor,
+  const disposed = await page.evaluate(async endpoint => {
+    const { BoilStreamLiveConsumer } = await import('/src/index.js');
+    let ready = 0, rows = 0, refreshed = 0, tokens = 0;
+    const c = new BoilStreamLiveConsumer(endpoint.replace('/stream/snapshot', '/stream/v3'), {
+      ...window.options,
       getToken: args => { tokens++; return window.options.getToken(args); },
-      async onSchema() { schemas++; await Promise.resolve(); c.close(); },
+      async onLiveStart() { ready++; await Promise.resolve(); c.close(); },
       onBatch(table) { rows += table.numRows; }, onRefreshRequired() { refreshed++; },
     });
     await c.run();
-    return { schemas, rows, refreshed, tokens, cursor: c.cursor };
-  }, { endpoint, cursor: recovered.cursor });
-  assert.deepEqual(disposed, { schemas: 1, rows: 0, refreshed: 0, tokens: 1, cursor: recovered.cursor });
-  assert.deepEqual(requests.slice(start).map(r => r.cursor), [recovered.cursor]);
+    return { ready, rows, refreshed, tokens, cursor: c.cursor };
+  }, endpoint);
+  assert.deepEqual(disposed, { ready: 1, rows: 0, refreshed: 0, tokens: 1, cursor: undefined });
+  assert.deepEqual(requests.slice(start).map(r => r.cursor), [undefined]);
   assert.ok(requests.every(request => request.credential === 'good'));
   return 4;
 }
