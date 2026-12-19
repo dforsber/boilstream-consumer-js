@@ -7,11 +7,9 @@ export function canOpenStream({ peerLimit, active, live, originActive, originLiv
 }
 
 export function nextRequest(queue, state, limits) {
-  // Finite work must not sit behind subscriptions that cannot use its reserve.
-  for (const longLived of [false, true]) {
-    if (!canOpenStream(state, longLived, limits)) continue;
-    const index = queue.findIndex(request => request.longLived === longLived);
-    if (index >= 0) return index;
-  }
-  return -1;
+  // FIFO among eligible requests. Only bypass a subscription when the
+  // remaining capacity is reserved for finite work.
+  if (!queue.length || !canOpenStream(state, false, limits)) return -1;
+  if (canOpenStream(state, true, limits)) return 0;
+  return queue.findIndex(request => !request.longLived);
 }

@@ -21,7 +21,9 @@ test('SETTINGS reductions cannot over-admit; draining sessions still count again
 });
 test('finite requests bypass a blocked subscription without starving the oldest eligible subscription', () => {
   const queue = [{ longLived: true }, { longLived: false }, { longLived: true }];
-  assert.equal(nextRequest(queue, state(), limits), 1);
+  assert.equal(nextRequest(queue, state({ live: 3, active: 3, originLive: 3, originActive: 3 }), limits), 1);
+  assert.equal(nextRequest(queue, state(), limits), 0);
+  assert.equal(nextRequest(queue.slice(1), state(), limits), 0);
   assert.equal(nextRequest([queue[0], queue[2]], state(), limits), 0);
   assert.equal(nextRequest(queue, state({ active: 4 }), limits), -1);
 });

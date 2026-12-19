@@ -240,6 +240,26 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(f.connections, 1);
   });
 
+  test('an earlier live request survives a refill burst while the finite reserve advances', { timeout: 5000 }, async t => {
+    const f = await fixture(t, { settings: { maxConcurrentStreams: 0 } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert });
+    t.after(() => pool.close());
+    const connected = once(f.server, 'session');
+    const live = pool.fetch(f.origin + '/stream/v3', streamOptions);
+    const [session] = await connected;
+    await settings(session, { maxConcurrentStreams: 0 });
+    const pages = Array.from({ length: 8 }, () => pool.fetch(f.origin + '/stream/snapshot').then(r => r.text()));
+    assert.equal(pool.stats().pending, 9);
+    await settings(session, { maxConcurrentStreams: 2 });
+    const reader = (await live).body.getReader();
+    assert.match(text((await reader.read()).value), /ready/);
+    assert.deepEqual(await Promise.all(pages), Array(8).fill('{}'));
+    await reader.cancel();
+    assert.equal(f.requests[0][':path'], '/stream/v3');
+    assert.equal(f.connections, 1);
+    await pool.close(); assertTransportDisposed(pool);
+  });
+
   test('SETTINGS reduction waits for existing streams to retire without opening extra sessions', { timeout: 5000 }, async t => {
     const f = await fixture(t, { settings: { maxConcurrentStreams: 3 } });
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());
