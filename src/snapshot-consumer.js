@@ -1,4 +1,6 @@
 import { liveCursorValid, liveReadyValid, privateLiveCursorValid, privateReplayCursorValid } from './live-history.js';
+import { HandoverSession, decodeHandover } from './handover.js';
+import { DiscoverySeeds } from './recovery.js';
 import { createParser } from 'eventsource-parser';
 import { decodeArrowIPC, decodeBinaryArrowIPC } from './decoder.js';
 import { BinaryFrameDecoder, BINARY_CONTENT_TYPE, BINARY_VERSION_HEADER } from './binary-frame.js';
@@ -11,6 +13,11 @@ export class StreamError extends Error {
     this.name = 'StreamError';
     this.code = code;
   }
+}
+// Credential providers opt in only for temporary failures. A denied or
+// invalid login must never enter a continuous transport recovery loop.
+export class TemporaryCredentialError extends Error {
+  constructor() { super("Credential temporarily unavailable"); }
 }
 class Retry extends Error {
   constructor(unauthorized = false, delay = 0) {
@@ -52,6 +59,18 @@ function io(operation, controller, milliseconds, discard) {
     }, () => finish(reject, new Retry()));
   });
 }
+async function credential(options, controller, unauthorized) {
+  const token = await io(async () => {
+    try { return await options.getToken({ signal: controller.signal, unauthorized }); }
+    catch (error) {
+      if (error instanceof TemporaryCredentialError) throw error;
+      return null;
+    }
+  }, controller, options.ioTimeoutMs);
+  if (token === null) fail('authentication_failed');
+  if (typeof token !== 'string' || !/^(?:[A-Fa-f0-9]{64}|[A-Fa-f0-9]{128})$/.test(token)) fail('invalid_credential');
+  return token;
+}
 function delay(milliseconds, signal) {
   return new Promise(resolve => {
     if (signal.aborted) { resolve(); return; }
@@ -79,13 +98,15 @@ async function finiteJson(response, controller, timeout, limit, code) {
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
 }
 
-/**
- * One finite snapshot or one V3 live subscription. Construct, then await run(). Application
- * callbacks may be async; only their successful completion commits a cursor.
- */
+function streamPath(mode) {
+  return mode === 'live' ? '/stream/v3' : mode === 'legacy' ? '/stream/v2' : '/stream/snapshot';
+}
+
+/** One reader per subscription. Commit the cursor after application callbacks succeed. */
 export class BoilStreamSnapshotConsumer {
   #url; #options; #fetch; #controller = new AbortController();
   #cursor; #schema = null; #running = false; #provisional = false;
+  #handover; #admittedOwner;
   #progress = 0; #routing; #reauthenticateStream = false; #comparing = false;
 
   constructor(url, options) {
@@ -93,7 +114,7 @@ export class BoilStreamSnapshotConsumer {
     try { endpoint = new URL(url, globalThis.location?.href); } catch { fail('invalid_endpoint'); }
     const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname);
     if ((endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && loopback)) ||
-        endpoint.pathname !== (options?.mode === 'live' ? '/stream/v3' : '/stream/snapshot') || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+        endpoint.pathname !== (streamPath(options?.mode)) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
       fail('invalid_endpoint');
     }
     for (const name of ['getToken', 'onRefreshRequired', ...(options?.mode === 'live' ? ['onLiveStart','onBatch'] : ['onSnapshotStart', 'onSnapshot', 'onSnapshotComplete', 'onSnapshotDiscard'])]) {
@@ -105,19 +126,28 @@ export class BoilStreamSnapshotConsumer {
       ioTimeoutMs: 30000, maxEventChars: 24 * 1024 * 1024, ...options,
     };
     const o = this.#options;
-    if (!['snapshot', 'live'].includes(o.mode)) fail('invalid_mode');
+    if (!['snapshot', 'legacy', 'live'].includes(o.mode)) fail('invalid_mode');
+    if (o.mode === 'legacy' && typeof o.onBatch !== 'function') fail('missing_callback');
     if (!['binary', 'sse'].includes(o.format) || !positive(o.maxArrowBytes, 16 * 1024 * 1024) || o.maxArrowBytes < 16) fail('invalid_limits');
     if (o.serverTiming !== undefined && typeof o.serverTiming !== 'boolean') fail('invalid_limits');
     if (o.getResumeCursor !== undefined) fail('invalid_options');
     if (!Number.isSafeInteger(o.maxRetries) || o.maxRetries < 0 || o.maxRetries > 100 ||
         !positive(o.retryMinMs, 60000) || !positive(o.retryMaxMs, 60000) || o.retryMinMs > o.retryMaxMs ||
         !positive(o.ioTimeoutMs, 300000) || !positive(o.maxEventChars, 24 * 1024 * 1024)) fail('invalid_limits');
-    if (o.cursor !== undefined && (o.mode !== 'live' || !liveCursorValid(o.cursor))) fail('invalid_cursor');
+    if (o.cursor !== undefined && (o.mode === 'legacy'
+      ? !rawReplayCursorValid(o.cursor) && !privateReplayCursorValid(o.cursor)
+      : o.mode !== 'live' || !liveCursorValid(o.cursor))) fail('invalid_cursor');
     this.#cursor = o.cursor;
     this.#url = endpoint.href;
     if (o.ownerRouting !== undefined) {
       this.#routing = ownerRoutingPolicy(endpoint.href, o.ownerRouting);
       if (!this.#routing) fail('invalid_owner_routing');
+      if (o.mode === 'legacy') this.#routing.discoveryUrl = endpoint.origin + '/stream/v2/owner';
+      const seeds = o.ownerRouting.seeds;
+      if (seeds !== undefined && !(seeds instanceof DiscoverySeeds)) fail('invalid_owner_routing');
+      this.#routing.seeds = seeds;
+      this.#handover = o.ownerRouting.handover;
+      if (this.#handover !== undefined && !(this.#handover instanceof HandoverSession)) fail('invalid_owner_routing');
     }
     const fetch = options.fetch ?? globalThis.fetch;
     if (typeof fetch !== 'function') fail('fetch_unavailable');
@@ -212,8 +242,7 @@ export class BoilStreamSnapshotConsumer {
         const timer = setTimeout(closed, o.ioTimeoutMs);
         let response;
         try {
-          const token = await io(() => o.getToken({ signal, unauthorized }), controller, o.ioTimeoutMs);
-          if (typeof token !== 'string' || !/^(?:[A-Fa-f0-9]{64}|[A-Fa-f0-9]{128})$/.test(token)) fail('invalid_credential');
+          const token = await credential(o, controller, unauthorized);
           if (this.#routing && !reauthenticate) endpoint = await this.#discover(token, controller);
           response = await io(() => this.#fetch(new URL('/stream/coverage', endpoint).href, {
             method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -260,10 +289,14 @@ export class BoilStreamSnapshotConsumer {
   async #discover(token, controller) {
     const o = this.#options;
     let response;
+    const { seeds, trustedOrigins, discoveryUrl } = this.#routing;
+    const origin = seeds?.select(trustedOrigins);
+    const url = origin ? origin + new URL(discoveryUrl).pathname : discoveryUrl;
     // One finite discovery deadline, including slow/trickled response bodies.
-    const timer = setTimeout(() => controller.abort(), o.ioTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), seeds && trustedOrigins.size > 1
+      ? Math.min(2000, o.ioTimeoutMs) : o.ioTimeoutMs);
     try {
-      response = await io(() => this.#fetch(this.#routing.discoveryUrl, {
+      response = await io(() => this.#fetch(url, {
         method: 'GET', headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
         signal: controller.signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
       }), controller, o.ioTimeoutMs, discardResponse);
@@ -271,7 +304,13 @@ export class BoilStreamSnapshotConsumer {
       const text = await finiteJson(response, controller, o.ioTimeoutMs, 4096, 'invalid_owner_route');
       const endpoint = decodeOwnerRoute(text, this.#routing.trustedOrigins);
       if (!endpoint) fail('invalid_owner_route');
-      return endpoint + (o.mode === 'live' ? '/stream/v3' : '/stream/snapshot');
+      return endpoint + streamPath(o.mode);
+    } catch (error) {
+      // One probe per attempt. Never bypass authority or rate instructions.
+      if (seeds && error instanceof Retry && !this.#controller.signal.aborted &&
+          !error.unauthorized && !error.delay && response?.status !== 429)
+        seeds.unavailable(origin, trustedOrigins);
+      throw error;
     } finally {
       clearTimeout(timer);
       if (response?.body && !response.body.locked) await response.body.cancel().catch(() => {});
@@ -283,39 +322,49 @@ export class BoilStreamSnapshotConsumer {
     const closed = () => controller.abort();
     this.#controller.signal.addEventListener('abort', closed, { once: true });
     if (this.#controller.signal.aborted) controller.abort();
-    let reader, response;
+    let reader, response, admitted = false, completed = false, schemaSignature;
     const signal = controller.signal;
     const o = this.#options;
     const liveMode = o.mode === 'live';
+    const legacy = o.mode === 'legacy';
     let retryDelay = 0;
     try {
-      const token = await io(() => o.getToken({ signal, unauthorized }), controller, o.ioTimeoutMs);
-      if (typeof token !== 'string' || !/^(?:[A-Fa-f0-9]{64}|[A-Fa-f0-9]{128})$/.test(token)) fail('invalid_credential');
+      const token = await credential(o, controller, unauthorized);
       // A 401 refresh retries that same authority; it never probes another owner.
       if (this.#routing && !this.#reauthenticateStream) {
         this.#url = await this.#discover(token, controller);
       }
+      const ownerOrigin = new URL(this.#url).origin;
+      if (this.#handover && this.#admittedOwner && this.#admittedOwner !== ownerOrigin) {
+        this.#cursor = undefined;
+        this.#schema = null;
+      }
       const binary = o.format === 'binary';
       const headers = { Accept: binary ? BINARY_CONTENT_TYPE : 'text/event-stream', Authorization: `Bearer ${token}` };
       if (this.#cursor !== undefined) headers['Last-Event-ID'] = this.#cursor;
+      if (liveMode && this.#handover) headers['X-BoilStream-Handover'] = '1';
       if (o.serverTiming) headers['X-BoilStream-Timing'] = '1';
       response = await io(() => this.#fetch(this.#url, {
         method: 'GET', headers, signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
       }), controller, o.ioTimeoutMs, discardResponse);
       this.#checkResponse(response, true);
-      if (response.headers.get(binary ? BINARY_VERSION_HEADER : 'x-boilstream-sse-version') !== (liveMode ? '3' : '1') ||
+      if (response.headers.get(binary ? BINARY_VERSION_HEADER : 'x-boilstream-sse-version') !== (liveMode ? '3' : legacy && !binary ? '2' : '1') ||
           response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== (binary ? BINARY_CONTENT_TYPE : 'text/event-stream') || !response.body) fail('protocol_mismatch');
       const historyIdentity = response.headers.get('x-boilstream-live-identity') ?? undefined;
       if (historyIdentity !== undefined && !liveReadyValid(historyIdentity)) fail('invalid_cursor');
       const privateHistory = !liveMode && historyIdentity?.startsWith('g1i.') === true;
       const cursorValid = liveMode ? liveCursorValid : privateHistory ? privateReplayCursorValid : rawReplayCursorValid;
+      if (legacy && this.#cursor !== undefined && !cursorValid(this.#cursor)) fail('invalid_cursor');
+      const negotiated = liveMode && this.#handover && response.headers.get('x-boilstream-handover') === '1';
+      if (liveMode) this.#admittedOwner = ownerOrigin;
       reader = response.body.getReader();
+      admitted = true;
       // An in-flight batch may be the first publication on a replacement
       // socket, even when its immediate delivery was the last applied marker.
       // Keep duplicate-frame validation local to this response.
       let deliveredHere = false;
       let stage = liveMode ? 'live-ready' : 'schema', timing, liveIdentity, privateLive = false;
-      if (!liveMode) {
+      if (!liveMode && this.#cursor === undefined) {
         this.#provisional = true;
         await this.#callback('onSnapshotStart', { signal: this.#controller.signal, governed: privateHistory });
       }
@@ -353,6 +402,19 @@ export class BoilStreamSnapshotConsumer {
         for (const event of events(value)) {
             if (this.#controller.signal.aborted) return;
             const { event: kind, id, data } = event;
+            if (kind === 'handover') {
+              if (!negotiated || timing || id !== undefined ||
+                  (stage !== 'live' && stage !== 'schema')) fail('invalid_control');
+              const notice = decodeHandover(data);
+              if (!notice) fail('invalid_control');
+              this.#handover.observe(notice, ownerOrigin, this.#routing.trustedOrigins, token, signal);
+              if (notice.action === 'switch') {
+                this.#cursor = undefined;
+                this.#schema = null;
+                throw new Retry(false, retryDelay);
+              }
+              continue;
+            }
             if (kind === 'refresh-required') fail('refresh_required');
             if (kind === 'live-ready') {
               if (!liveMode || stage !== 'live-ready' || !liveReadyValid(id) || data !== '{}') fail('invalid_control');
@@ -383,22 +445,36 @@ export class BoilStreamSnapshotConsumer {
               continue;
             }
             if (kind === 'timing') {
-              if (!liveMode || privateLive || !o.serverTiming || stage !== 'live' || timing || id !== undefined || data.length > 24 * 1024) fail('invalid_timing');
+              if ((!liveMode && !legacy) || privateLive || privateHistory || !o.serverTiming || stage !== 'live' || timing || id !== undefined || data.length > 24 * 1024) fail('invalid_timing');
               try { timing = JSON.parse(data); } catch { fail('invalid_timing'); }
-              if (timing?.version !== 2 || !cursorValid(timing.cursor) || !Array.isArray(timing.samples) ||
+              if (timing?.version !== (liveMode ? 2 : 1) || !cursorValid(timing.cursor) || !Array.isArray(timing.samples) ||
                   timing.samples.length === 0 || timing.samples.length > 64) fail('invalid_timing');
               let end = 0;
               for (const sample of timing.samples) {
-                if (!sample || !['row_start', 'rows', 'ingress_to_live_enqueue_us']
+                if (!sample || !['row_start', 'rows', ...(liveMode ? ['ingress_to_live_enqueue_us'] : ['ingress_to_publication_us', 'publication_to_enqueue_us'])]
                     .every(key => Number.isSafeInteger(sample[key]) && sample[key] >= 0) ||
                     sample.rows === 0 || sample.row_start < end ||
-                    !Number.isSafeInteger(sample.row_start + sample.rows)) fail('invalid_timing');
+                    !Number.isSafeInteger(sample.row_start + sample.rows) ||
+                    !(liveMode || Number.isSafeInteger(sample.ingress_to_publication_us + sample.publication_to_enqueue_us))) fail('invalid_timing');
                 const phases = sample.pipeline_us;
-                if (!Array.isArray(phases) || phases.length !== 4 ||
-                    !phases.every(value => Number.isSafeInteger(value) && value >= 0)) fail('invalid_timing');
-                const sum = phases.reduce((total, value) => total + value, 0);
-                if (!Number.isSafeInteger(sum) || sum > sample.ingress_to_live_enqueue_us ||
-                    sample.ingress_to_live_enqueue_us - sum > 3) fail('invalid_timing');
+                if (liveMode && phases === undefined) fail('invalid_timing');
+                if (phases !== undefined) {
+                  if (!Array.isArray(phases) || phases.length !== (liveMode ? 4 : 9) ||
+                      !phases.every(value => Number.isSafeInteger(value) && value >= 0)) fail('invalid_timing');
+                  if (liveMode) {
+                    const sum = phases.reduce((total, value) => total + value, 0);
+                    if (!Number.isSafeInteger(sum) || sum > sample.ingress_to_live_enqueue_us || sample.ingress_to_live_enqueue_us - sum > 3) fail('invalid_timing');
+                    end = sample.row_start + sample.rows;
+                    continue;
+                  }
+                  let before = 0;
+                  for (let i = 0; i < 7; i++) before += phases[i];
+                  const after = phases[7] + phases[8];
+                  const firstGap = sample.ingress_to_publication_us - before;
+                  const lastGap = sample.publication_to_enqueue_us - after;
+                  if (!Number.isSafeInteger(before) || !Number.isSafeInteger(after) ||
+                      firstGap < 0 || firstGap > 6 || lastGap < 0 || lastGap > 1) fail('invalid_timing');
+                }
                 end = sample.row_start + sample.rows;
               }
               continue;
@@ -409,6 +485,12 @@ export class BoilStreamSnapshotConsumer {
               await this.#callback('onSnapshotComplete', id, { signal: this.#controller.signal, liveIdentity: historyIdentity, governed: privateHistory });
               this.#cursor = id;
               this.#provisional = false;
+              if (legacy) {
+                this.#progress++;
+                stage = 'live';
+                continue;
+              }
+              completed = true;
               return; // A finite snapshot never upgrades to a tail.
             }
             if (!['schema', 'snapshot', 'batch'].includes(kind)) fail('unknown_event');
@@ -417,17 +499,18 @@ export class BoilStreamSnapshotConsumer {
               if (id !== (liveMode ? undefined : this.#cursor)) fail('invalid_cursor');
             } else if (kind === 'snapshot') {
               if (stage !== 'snapshot' || id !== undefined) fail('invalid_snapshot');
-            } else if (stage !== 'live' || !cursorValid(id) || (id === this.#cursor && (deliveredHere || privateLive)) ||
+            } else if (stage !== 'live' || !cursorValid(id) || (id === this.#cursor && (legacy || deliveredHere || privateLive)) ||
                 (liveMode && (privateLive ? !privateLiveCursorValid(id) : id.slice(0, 70) !== liveIdentity || id[70] === '3'))) fail('invalid_batch');
             let table;
             try { table = (binary ? decodeBinaryArrowIPC : decodeArrowIPC)(data, o.arrowOptions); } catch { fail('invalid_arrow'); }
             if (kind === 'schema') {
               if (table.numRows !== 0) fail('invalid_schema');
+              schemaSignature = JSON.stringify(table.schema.fields);
               this.#schema = table.schema;
               await this.#callback('onSchema', table.schema, this.#cursor);
-              stage = liveMode ? 'live' : 'snapshot';
+              stage = liveMode || this.#cursor !== undefined ? 'live' : 'snapshot';
             } else {
-              if (JSON.stringify(table.schema.fields) !== JSON.stringify(this.#schema.fields)) fail('schema_mismatch');
+              if (JSON.stringify(table.schema.fields) !== schemaSignature) fail('schema_mismatch');
               if (kind === 'snapshot') await this.#callback('onSnapshot', table, { signal: this.#controller.signal, arrowIPC: binary ? data : undefined });
               else {
                 if (timing && (timing.cursor !== id || timing.samples.some(sample => sample.row_start + sample.rows > table.numRows))) fail('invalid_timing');
@@ -443,6 +526,9 @@ export class BoilStreamSnapshotConsumer {
       }
     } finally {
       controller.abort();
+      if (admitted && !completed && !this.#controller.signal.aborted) {
+        try { Promise.resolve(o.onTransportLost?.()).catch(() => {}); } catch {}
+      }
       this.#controller.signal.removeEventListener('abort', closed);
       if (reader) { await reader.cancel().catch(() => {}); reader.releaseLock(); }
       else if (response?.body) await response.body.cancel().catch(() => {});

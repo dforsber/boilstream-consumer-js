@@ -211,3 +211,105 @@ test('one finite read stops at the sealed cut without opening a second tail', as
   assert.equal(applied, 1);
   assert.equal(client.cursor, cursor);
 });
+
+test('credential denial stops immediately, only temporary failures consume retries', async () => {
+  const { TemporaryCredentialError } = await import('../src/index.js');
+  for (const temporary of [false, true]) {
+    let calls = 0, refreshed = 0;
+    const c = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+      maxRetries: 2, retryMinMs: 1, retryMaxMs: 1,
+      getToken() { calls++; throw temporary ? new TemporaryCredentialError() : Error('denied'); },
+      fetch: () => assert.fail('must not fetch'), onRefreshRequired() { refreshed++; },
+    }));
+    await assert.rejects(c.run(), {code: temporary ? 'retry_exhausted' : 'authentication_failed'});
+    assert.equal(calls, temporary ? 3 : 1);
+    assert.equal(refreshed, temporary ? 0 : 1);
+  }
+});
+
+test('handover keeps a committed marker on same-owner reconnect only', async () => {
+  const { HandoverSession } = await import('../src/index.js');
+  for (const move of [false, true]) {
+    const seen = [];
+    let routes = 0;
+    const c = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+      ownerRouting: {allowedOrigins:['https://second.invalid'],handover:new HandoverSession()},
+      maxRetries:1,retryMinMs:1,retryMaxMs:1,
+      fetch: async (url, init) => {
+        if (url.endsWith('/owner')) return Response.json({
+          protocol:'boilstream-http-stream-route-v1',
+          endpoint: ++routes === 2 && move ? 'https://second.invalid' : 'https://owner.invalid'
+        });
+        seen.push(new Headers(init.headers).get('last-event-id'));
+        if (seen.length === 2) return new Response(null,{status:403});
+        return response(bytes(['live-ready',null,ready],['schema',schema],['batch',data,batchId]),4096);
+      }
+    }));
+    await assert.rejects(c.run(), {code:'http_refused'});
+    assert.deepEqual(seen,[null,move ? null : batchId]);
+  }
+});
+
+test('one API identity across imports and explicit legacy tail only', async () => {
+  const root = await import('boilstream-consumer'), alias = await import('boilstream-consumer/live');
+  assert.equal(root, alias);
+  const wire = bytes(['schema',schema],['snapshot-complete',null,'r1.base'],['batch',data,'r1.next']);
+  const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
+    mode:'legacy', fetch: async () => response(wire,4096,'1'),
+    onSnapshotStart(){},onSnapshot(){},onSnapshotComplete(){},onSnapshotDiscard(){},
+    onBatch(){client.close();},
+  }));
+  await client.run();
+  assert.equal(client.cursor,'r1.next');
+});
+
+test('only unexpected loss of an admitted snapshot signals transport loss', async () => {
+  for (const outcome of ['complete','truncated','closed','refused']) {
+    let lost = 0;
+    const wire = bytes(['schema',schema], ...(outcome === 'complete' ? [['snapshot-complete',null,'r1.base']] : []));
+    const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot',options({
+      fetch:async () => outcome === 'refused' ? new Response(null,{status:403}) : response(wire,4096,'1'),
+      onSnapshotStart(){if(outcome === 'closed') client.close();},onSnapshot(){},onSnapshotComplete(){},onSnapshotDiscard(){},
+      onTransportLost(){lost++; throw Error('observer');},
+    }));
+    if (outcome === 'truncated' || outcome === 'refused') await assert.rejects(client.run());
+    else await client.run();
+    assert.equal(lost, outcome === 'truncated' ? 1 : 0, outcome);
+  }
+});
+
+test('schema comparison is bound to the wire schema before exposing it', async () => {
+  const other = tableToIPC(tableFromArrays({different: BigInt64Array.from([1n])}),'stream');
+  const wire = bytes(['live-ready',null,ready],['schema',schema],['batch',other,batchId]);
+  const client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3',options({
+    fetch: async () => response(wire,4096),
+    onSchema(s){ s.fields[0].name='different'; },
+  }));
+  await assert.rejects(client.run(),{code:'schema_mismatch'});
+});
+
+test('only negotiated handover can switch, even when discovery returns the prior owner', async () => {
+  const { HandoverSession } = await import('../src/index.js');
+  const notice = JSON.stringify({operation:'00000000-0000-4000-8000-000000000001',
+    attempt:'1', generation:'1', ttl_ms:100, action:'switch', endpoint:null});
+  const wire = bytes(['live-ready',null,ready], ['schema',schema], ['batch',data,batchId], ['handover',notice]);
+  for (const negotiated of [false,true]) {
+    const seen = [];
+    const client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+      ownerRouting:{allowedOrigins:[],handover:new HandoverSession()},
+      maxRetries:1,retryMinMs:1,retryMaxMs:1,
+      fetch: async (url, init) => {
+        if (url.endsWith('/owner')) return Response.json({
+          protocol:'boilstream-http-stream-route-v1',endpoint:'https://owner.invalid'
+        });
+        seen.push(new Headers(init.headers).get('last-event-id'));
+        if (seen.length === 2) return new Response(null,{status:403});
+        const result = response(wire,4096);
+        if (negotiated) result.headers.set('x-boilstream-handover','1');
+        return result;
+      }
+    }));
+    await assert.rejects(client.run(),{code:negotiated ? 'http_refused' : 'invalid_control'});
+    assert.deepEqual(seen,negotiated ? [null,null] : [null]);
+  }
+});

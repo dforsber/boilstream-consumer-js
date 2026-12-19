@@ -23,7 +23,7 @@ const initial = start(Buffer.from(tableToIPC(sample.slice(0, 0), 'stream')).toSt
 const files = new Map([
   ['/src/index.js', new URL('../src/index.js', import.meta.url)],
   ['/src/decoder.js', new URL('../src/decoder.js', import.meta.url)],
-  ...['snapshot-consumer','binary-frame','stream-routing','subscriptions', 'live-history'].map(name => [`/src/${name}.js`,new URL(`../src/${name}.js`,import.meta.url)]),
+  ...['snapshot-consumer','binary-frame','stream-routing','handover','recovery','subscriptions', 'live-history'].map(name => [`/src/${name}.js`,new URL(`../src/${name}.js`,import.meta.url)]),
   ...['index', 'parse', 'errors'].map(name => [`/parser/${name}.js`, new URL(`../node_modules/eventsource-parser/dist/${name}.js`, import.meta.url)]),
   ['/flechette.mjs', new URL('../node_modules/@uwdata/flechette/dist/flechette.mjs', import.meta.url)],
 ]);

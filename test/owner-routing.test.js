@@ -200,5 +200,20 @@ test('first reconnect and server-directed retries spread within the configured b
   assert.equal(delay(2, 1000, 0.5), 1500);
   assert.equal(delay(100, 29000, 0.5), 29500);
   assert.equal(delay(1, 45000, 0), 30000);
+  assert.equal(delay(1, 30000, 0.5), 30500);
+  assert.equal(delay(1, 45000, 0.9), 30900);
   assert.equal(reconnectDelayMs(1, 1, 8, 0, 0.99), 1);
+});
+
+test('one discovery per attempt, sharing only workspace seed preference', async () => {
+  const { DiscoverySeeds } = await import('../src/index.js');
+  const seeds = new DiscoverySeeds(), calls = [];
+  const read = (pool, maxRetries) => new BoilStreamSnapshotConsumer(seed, options({
+    maxRetries, ownerRouting: { seeds: pool, allowedOrigins: [owner, 'https://other.example'] },
+    fetch: async url => { calls.push(new URL(url).origin); return new Response(null, {status:503}); },
+  })).run();
+  await assert.rejects(read(seeds, 1), {code:'retry_exhausted'});
+  await assert.rejects(read(seeds, 0), {code:'retry_exhausted'});
+  await assert.rejects(read(new DiscoverySeeds(), 0), {code:'retry_exhausted'});
+  assert.deepEqual(calls, ['https://seed.example',owner,'https://other.example','https://seed.example']);
 });

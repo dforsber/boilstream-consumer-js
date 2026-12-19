@@ -1,11 +1,15 @@
 {
   "name": "boilstream-consumer",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "BoilStream binary Arrow and SSE consumer SDK \u2014 real-time Arrow data streaming for browsers and Node.js",
   "type": "module",
   "main": "src/index.js",
   "exports": {
     ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./live": {
       "types": "./src/index.d.ts",
       "default": "./src/index.js"
     },

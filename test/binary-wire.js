@@ -5,12 +5,12 @@ export const binaryHeaders = {
   'x-boilstream-stream-version': '1',
 };
 export function binaryEvent(kind, data, cursor = '') {
-  const kinds = ['schema','snapshot','snapshot-complete','batch','heartbeat','refresh-required','timing','live-ready'];
+  const kinds = ['schema','snapshot','snapshot-complete','batch','heartbeat','refresh-required','timing','live-ready','handover'];
   const number = kinds.indexOf(kind) + 1;
   if (!number) throw new Error('Unknown fixture frame');
   const payload = ['schema','snapshot','batch'].includes(kind)
     ? typeof data === 'string' ? Buffer.from(data, 'base64') : Buffer.from(data)
-    : kind === 'timing' ? Buffer.from(data) : Buffer.alloc(0);
+    : ['timing','handover'].includes(kind) ? Buffer.from(data) : Buffer.alloc(0);
   const id = Buffer.from(cursor), pad = size => (size + 7) & ~7;
   const bytes = Buffer.alloc(16 + pad(id.length) + pad(payload.length));
   bytes.write('BSF1'); bytes[4] = number;

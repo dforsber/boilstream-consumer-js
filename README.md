@@ -7,6 +7,21 @@ Use `BoilStreamSnapshotConsumer` for a separate, finite read on `/stream/snapsho
 Both decode Arrow with Flechette. A live subscription starts at admission and
 does not replay the disconnected interval.
 
+## Recovery and compatibility in 0.2.4
+
+The root and live exports share the same classes. The local V2 demo can opt
+into legacy mode explicitly. Normal subscriptions keep V3 live and finite
+snapshots independent. Only unexpected termination of an admitted reader
+calls `onTransportLost`. Normal completion and close are silent.
+
+Throw `TemporaryCredentialError` only for transient vending failures. Other
+provider errors stop the reader with a redacted authentication failure.
+Share one `DiscoverySeeds` per workspace for one discovery probe per attempt.
+A negotiated handover keeps the applied cursor across a reconnect to the
+same owner and clears it on a switch or move. Long-running readers can
+opt into `continuousReader` with a cancellable 15–30 second cooldown after
+exhaustion. Never apply this to snapshots or writes.
+
 ## Use the matching SDK checkout
 
 Use the same reviewed revision for the SDK and the example. Older releases
@@ -151,7 +166,8 @@ Defaults: eight consecutive retries without committed progress, jittered backoff
 from 500ms to 30s, 30s per token/network read, 16MiB IPC payload, and one binary frame decoded
 before each application callback. SSE compatibility permits 24MiB partial event
 text and 256 queued events per bounded parser feed. Retry
-hints are capped. Successful application commits reset the retry budget. Protocol,
+hints are capped. At the cap jitter adds up to 1s, except with a fixed delay.
+Successful application commits reset the retry budget. Protocol,
 decode and permanent HTTP failures invalidate state instead of reconnecting.
 Both formats require complete modern Arrow IPC streams; malformed base64, missing
 stream framing, oversized payloads or absent schema fail closed. This does not

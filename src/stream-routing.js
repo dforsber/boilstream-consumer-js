@@ -61,6 +61,9 @@ export function retryDelayMs(milliseconds, secondsOrDate, nowMs) {
 // the caller's budget, not a deadline for all subscribers to wake together.
 export function reconnectDelayMs(min, max, failures, retryAfter, fraction) {
   const floor = Math.min(max, Math.max(min, retryAfter));
+  // The maximum caps the server hint. At the cap, scatter clients after
+  // that floor by up to one second. Preserve explicitly fixed intervals.
+  if (floor === max && min < max) return floor + fraction * Math.min(1000, max / 10);
   const window = Math.min(max - floor, min * 2 ** Math.min(failures - 1, 16));
   return floor + fraction * window;
 }

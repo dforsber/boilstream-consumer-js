@@ -26,7 +26,9 @@ export interface SnapshotConsumerOptions {
   maxArrowBytes?: number;
   /** Discover before each attempt. HTTPS origins are exact, canonical trust entries;
    * the constructor's origin is also trusted. Omit to keep manual endpoint routing. */
-  ownerRouting?: { allowedOrigins: readonly string[] };
+  ownerRouting?: { allowedOrigins: readonly string[]; seeds?: DiscoverySeeds; handover?: HandoverSession };
+  /** An admitted stream ended unexpectedly. Silent on completion or close. */
+  onTransportLost?: () => void;
   getToken: (context: { signal: AbortSignal; unauthorized: boolean }) => string | Promise<string>;
   onSnapshotStart: (context: { signal: AbortSignal; governed?: boolean }) => void | Promise<void>;
   onSnapshot: (table: Table, context: ArrowBatchContext) => void | Promise<void>;
@@ -40,6 +42,7 @@ export interface SnapshotConsumerOptions {
   fetch?: typeof globalThis.fetch;
   maxRetries?: number;
   retryMinMs?: number;
+  /** Caps the base wait. A capped server hint adds up to 1s of jitter unless min equals max. */
   retryMaxMs?: number;
   ioTimeoutMs?: number;
   maxEventChars?: number;
@@ -78,8 +81,26 @@ export declare class BoilStreamLiveConsumer {
   run(): Promise<void>;
   close(): void;
 }
-export type SubscriptionOptions = SnapshotConsumerOptions | (LiveConsumerOptions & { mode: 'live' });
+/** Opt-in live measurements on one server clock; absent for historical replay. */
+export interface ServerTimingSample {
+  row_start: number;
+  rows: number;
+  ingress_to_publication_us: number;
+  publication_to_enqueue_us: number;
+  /** Optional nine-part partition; order is documented under live server timing. */
+  pipeline_us?: [number, number, number, number, number, number, number, number, number];
+}
 
+export interface LegacyConsumerOptions extends Omit<SnapshotConsumerOptions, 'mode'> {
+  mode: 'legacy';
+  cursor?: ReplayCursor;
+  serverTiming?: boolean;
+  onBatch(table: Table, cursor: ReplayCursor, context: ArrowBatchContext & {
+    serverTiming?: ServerTimingSample[] }): void | Promise<void>;
+}
+export type SubscriptionOptions = LegacyConsumerOptions | SnapshotConsumerOptions | (LiveConsumerOptions & { mode: 'live' });
+
+export declare class TemporaryCredentialError extends Error { constructor(); }
 export declare class StreamError extends Error {
   readonly code: string;
   constructor(code: string);
@@ -134,3 +155,14 @@ export declare class BoilStreamSubscriptions {
  * Replace snapshot-covered whole batches, preserving uncovered live batches.
  * Does not store messages, fetch history, or promise replay of disconnected gaps. */
 export declare function createLiveHistoryCoverage(snapshotCursor: ReplayCursor, liveIdentity: LiveCursor): (batchCursor: LiveCursor) => boolean;
+
+/** One shared instance per workspace, without tokens or owner decisions. */
+export declare class HandoverSession {
+  private readonly workspace: never;
+  constructor(fetcher?: typeof fetch);
+}
+export declare class DiscoverySeeds { private readonly _seeds: never; }
+type RunningReader = { run(): Promise<void>; close(): void };
+export declare function continuousReader(open: () => RunningReader, policy?: {
+  onExhausted?: () => void; allowRefresh?: () => boolean;
+}): RunningReader;
