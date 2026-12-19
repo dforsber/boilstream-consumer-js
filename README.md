@@ -7,7 +7,7 @@ Use `BoilStreamSnapshotConsumer` for a separate, finite read on `/stream/snapsho
 Both decode Arrow with Flechette. A live subscription starts at admission and
 does not replay the disconnected interval.
 
-## Recovery and compatibility in 0.2.4
+## Recovery and compatibility in 0.2.5
 
 The root and live exports share the same classes. The local V2 demo can opt
 into legacy mode explicitly. Normal subscriptions keep V3 live and finite
