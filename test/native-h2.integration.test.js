@@ -98,6 +98,70 @@ const waitFor = async predicate => {
 const settings = (session, value) => new Promise((resolve, reject) => session.settings(value, error => error ? reject(error) : resolve()));
 const text = value => new TextDecoder().decode(value);
 if (!process.env.SSE_TEST_UNTRUSTED) {
+  test('quiet H2 stays live past both read deadlines, then delivers and cancels independently', { timeout: 5000 }, async t => {
+    const { BoilStreamLiveConsumer } = await import('boilstream-consumer');
+    const { tableFromArrays, tableToIPC } = await import('apache-arrow');
+    const f = await fixture(t, { handle(stream, headers) {
+      stream.respond({ ':status': 200, ...liveHeaders, 'x-boilstream-quiet': '1' });
+      stream.write(binaryEvent('live-ready', null, ready));
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, stallTimeoutMs: 120 });
+    t.after(() => pool.close());
+    const starts = [Promise.withResolvers(), Promise.withResolvers()];
+    const received = Promise.withResolvers();
+    const clients = starts.map((start, i) => new BoilStreamLiveConsumer(f.origin + '/stream/v3', {
+      getToken: () => (i ? 'b' : 'a').repeat(64), fetch: pool.fetch, maxRetries: 0, ioTimeoutMs: 120,
+      onLiveStart() { start.resolve(); },
+      onBatch(table) { received.resolve([...table.getChild('value')]); },
+      onRefreshRequired() { assert.fail('unexpected refresh'); },
+    }));
+    t.after(() => clients.forEach(client => client.close()));
+    const runs = clients.map(c => c.run());
+    const outcomes = Promise.allSettled(runs);
+    await Promise.all(starts.map(s => s.promise));
+    assert.deepEqual(f.requests.map(h => h['x-boilstream-quiet']), ['1', '1']);
+    await new Promise(resolve => setTimeout(resolve, 320));
+    assert.equal(pool.stats().active, 2);
+    clients[0].close();
+    await runs[0];
+    const live = f.streams[f.requests.findIndex(h => h.authorization === 'Bearer ' + 'b'.repeat(64))];
+    const batch = tableFromArrays({ value: BigInt64Array.of(12n) });
+    live.write(binaryEvent('schema', tableToIPC(batch.slice(0, 0), 'stream')));
+    live.write(binaryEvent('batch', tableToIPC(batch, 'stream'), marker(1)));
+    assert.deepEqual(await received.promise, [12n]);
+    assert.equal(f.connections, 1);
+    assert.equal(f.requests.length, 2);
+    clients[1].close();
+    assert.deepEqual((await outcomes).map(r => r.status), ['fulfilled', 'fulfilled']);
+    await pool.close();
+    assertTransportDisposed(pool);
+  });
+
+  for (const mode of ['legacy', 'partial', 'no ready', 'disconnect']) {
+    test('quiet H2 still terminates on ' + mode, { timeout: 4000 }, async t => {
+      const { BoilStreamLiveConsumer } = await import('boilstream-consumer');
+      const f = await fixture(t, { handle(stream) {
+        stream.respond({ ':status': 200, ...liveHeaders, ...(mode !== 'legacy' && { 'x-boilstream-quiet': '1' }) });
+        if (mode === 'no ready') return;
+        stream.write(binaryEvent('live-ready', null, ready));
+        if (mode === 'partial') stream.write(binaryEvent('heartbeat').subarray(0, 4));
+      } });
+      const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, stallTimeoutMs: 500 });
+      t.after(() => pool.close());
+      const client = new BoilStreamLiveConsumer(f.origin + '/stream/v3', {
+        getToken: () => token, fetch: pool.fetch, maxRetries: 0, ioTimeoutMs: 130,
+        onLiveStart() { if (mode === 'disconnect') f.streams[0].session.destroy(); },
+        onBatch() { assert.fail('unexpected data'); }, onRefreshRequired() {},
+      });
+      t.after(() => client.close());
+      await assert.rejects(client.run(), { code: 'retry_exhausted' });
+      assert.equal(f.requests.length, 1);
+      assert.equal(pool.stats().counters.stalledReaders, 0);
+      await pool.close();
+      assertTransportDisposed(pool);
+    });
+  }
+
   test('immediate live binary subscriptions reserve ingestion capacity on one verified H2 session', { timeout: 5000 }, async t => {
     const { BoilStreamLiveConsumer } = await import('boilstream-consumer');
     const { tableFromArrays, tableFromIPC, tableToIPC } = await import('apache-arrow');

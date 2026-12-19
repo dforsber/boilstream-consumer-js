@@ -3,7 +3,7 @@ import { HandoverSession, decodeHandover } from './handover.js';
 import { DiscoverySeeds } from './recovery.js';
 import { createParser } from 'eventsource-parser';
 import { decodeArrowIPC, decodeBinaryArrowIPC } from './decoder.js';
-import { BinaryFrameDecoder, BINARY_CONTENT_TYPE, BINARY_VERSION_HEADER } from './binary-frame.js';
+import { QUIET_H2, BinaryFrameDecoder, BINARY_CONTENT_TYPE, BINARY_VERSION_HEADER } from './binary-frame.js';
 import { ownerRoutingPolicy, trustedOwnerOrigin, decodeOwnerRoute, responseAction, retryDelayMs, reconnectDelayMs } from './stream-routing.js';
 
 /** Stable, redacted errors: never include credentials, response bodies or URLs. */
@@ -46,7 +46,7 @@ function io(operation, controller, milliseconds, discard) {
     };
     const aborted = () => finish(reject, new Retry());
     signal.addEventListener('abort', aborted, { once: true });
-    timer = setTimeout(() => controller.abort(), milliseconds);
+    if (milliseconds !== null) timer = setTimeout(() => controller.abort(), milliseconds);
     Promise.resolve().then(() => {
       if (signal.aborted) throw new Retry();
       return operation();
@@ -356,6 +356,7 @@ export class BoilStreamSnapshotConsumer {
       if (liveMode && this.#handover) headers['X-BoilStream-Handover'] = '1';
       if (o.serverTiming) headers['X-BoilStream-Timing'] = '1';
       response = await io(() => this.#fetch(this.#url, {
+        [QUIET_H2]: liveMode && binary,
         method: 'GET', headers, signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
       }), controller, o.ioTimeoutMs, discardResponse);
       if (response.status === 401) this.#reauthenticateStream = true;
@@ -393,6 +394,7 @@ export class BoilStreamSnapshotConsumer {
           queue.push(event);
         },
       });
+      const quiet = liveMode && binary && response[QUIET_H2] === true;
       const decoder = binary ? new BinaryFrameDecoder(o.maxArrowBytes) : new TextDecoder('utf-8', { fatal: true });
       function* events(value) {
         try {
@@ -407,7 +409,10 @@ export class BoilStreamSnapshotConsumer {
       }
       for (;;) {
         if (this.#controller.signal.aborted) return;
-        const { done, value } = await io(() => reader.read(), controller, o.ioTimeoutMs);
+        // The first ready marker may precede the first schema by hours.
+        // Partial frames, pending timing metadata and setup retain deadlines.
+        const idle = quiet && stage !== 'live-ready' && decoder.betweenFrames && !timing;
+        const { done, value } = await io(() => reader.read(), controller, idle ? null : o.ioTimeoutMs);
         if (done) throw new Retry(false, retryDelay); // Incomplete frames never commit.
         if (value.byteLength > 32 * 1024 * 1024) fail('event_limit');
         // A generator yields one frame at a time; application callbacks finish

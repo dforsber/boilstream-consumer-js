@@ -19,6 +19,22 @@ function response(data, size = 1, version = '3') {
 const options = overrides => ({getToken:()=> 'a'.repeat(64), maxRetries:0,
   onLiveStart(){}, onBatch(){}, onRefreshRequired(){}, ...overrides});
 
+test('a response header alone cannot disable the browser read deadline', {timeout: 2000}, async () => {
+  let starts = 0;
+  const client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+    ioTimeoutMs: 40,
+    onLiveStart() { starts++; },
+    fetch: async (_url, init) => {
+      assert.equal(new Headers(init.headers).has('x-boilstream-quiet'), false);
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(binaryEvent('live-ready', null, ready)); },
+      }), {headers: {...binaryHeaders, 'x-boilstream-stream-version':'3', 'x-boilstream-quiet':'1'}});
+    },
+  }));
+  await assert.rejects(client.run(), {code:'retry_exhausted'});
+  assert.equal(starts, 1);
+});
+
 test('immediate live starts without a snapshot and commits only after application success', async () => {
   const wire = bytes(['live-ready',null,ready],['schema',schema],['batch',data,batchId]);
   for (const size of [1,7,1024,wire.length]) {

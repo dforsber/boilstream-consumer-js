@@ -281,6 +281,14 @@ finite discovery/ingestion; the pool holds at most 8 origins and 64 pending
 requests (8 MiB of queued byte bodies). Queue/connection/response-header setup
 has a 10-second deadline; idle sessions and unread bodies expire after 30 seconds.
 Bodies retain admission until consumed or cancelled, even after END_STREAM.
+
+The native H2 transport negotiates quiet binary V3 delivery with a compatible
+live consumer. Both ends must send `x-boilstream-quiet: 1`. After live readiness,
+the SDK waits between complete events without a read timer. Setup, incomplete
+frames, pending timing metadata and unread bodies retain their deadlines.
+Transport keepalives operate per connection. Cancellation and connection loss
+still end outstanding reads. Browser fetch, SSE and older servers retain the
+existing read deadline and heartbeat behavior.
 Peer SETTINGS also apply: a limit of zero admits nothing; one permits finite
 requests but cannot accommodate a subscription plus the finite reserve.
 

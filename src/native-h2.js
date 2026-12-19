@@ -8,6 +8,7 @@ function mark(task, phase, extra = {}) {
     elapsedMs: performance.now() - task.timing.started, ...extra });
 }
 import { canonicalHttpsOrigin, trustedOwnerOrigin } from './stream-routing.js';
+import { BINARY_CONTENT_TYPE, QUIET_H2 } from './binary-frame.js';
 import { nextRequest } from './native-h2-policy.js';
 
 export class Http2TransportError extends Error {
@@ -85,6 +86,7 @@ export function createHttp2Fetch(options = {}) {
     let session;
     try {
       session = connect(entry.origin, { ca, rejectUnauthorized: true, maxSessionMemory: 16,
+        keepAlive: true, keepAliveInitialDelay: 20000,
         settings: { enablePush: false, initialWindowSize: 65535, maxHeaderListSize: 16384 } });
     } catch { counters.connectionErrors++; rejectQueued(entry, failure('connection_failed')); return null; }
     let resolveClosed;
@@ -217,6 +219,8 @@ export function createHttp2Fetch(options = {}) {
         if (name.startsWith(':')) continue;
         for (const value of Array.isArray(values) ? values : [values]) resultHeaders.append(name, String(value));
       }
+      const quiet = status === 200 && task.headers['x-boilstream-quiet'] === '1' &&
+        resultHeaders.get('x-boilstream-quiet') === '1';
       let body = null;
       if (status === 204 || status === 205) {
         stream.resume(); bodyDone = true;
@@ -236,6 +240,9 @@ export function createHttp2Fetch(options = {}) {
           start(controller) { bodyController = controller; resetStall(); },
           async pull(controller) {
             try {
+              // A waiting pull is an active consumer. Resume stall accounting
+              // as soon as it has data to process, including on quiet streams.
+              if (quiet) clearTimeout(stall);
               const result = await reader.read();
               if (failed) return;
               if (result.done) { controller.close(); completeBody(); }
@@ -246,7 +253,9 @@ export function createHttp2Fetch(options = {}) {
         }, { highWaterMark: 0 });
       }
       responded = true;
-      task.resolve(new Response(body, { status, headers: resultHeaders }));
+      const response = new Response(body, { status, headers: resultHeaders });
+      if (quiet) response[QUIET_H2] = true;
+      task.resolve(response);
     });
     if (task.body !== null) {
       const drain = () => new Promise((resolve, reject) => {
@@ -338,6 +347,10 @@ export function createHttp2Fetch(options = {}) {
     }
     if (headers.has('accept-encoding') && headers.get('accept-encoding') !== 'identity') throw failure('unsupported_encoding');
     headers.set('accept-encoding', 'identity');
+    // Only the SDK frame reader can distinguish quiet time from a partial event.
+    if (headers.has('x-boilstream-quiet')) throw failure('invalid_headers');
+    if (init[QUIET_H2] && method === 'GET' && url.pathname === '/stream/v3' &&
+        headers.get('accept') === BINARY_CONTENT_TYPE) headers.set('x-boilstream-quiet', '1');
     const outgoing = { ':method': method, ':path': url.pathname + url.search, [sensitiveHeaders]: [':path', 'authorization'] };
     let headerBytes = outgoing[':path'].length;
     for (const [key, value] of headers) { if (key.startsWith(':')) throw failure('invalid_headers'); outgoing[key] = value; headerBytes += key.length + value.length; }

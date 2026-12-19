@@ -1,6 +1,9 @@
 import { liveCursorValid, liveReadyValid, privateReplayCursorValid } from './live-history.js';
 // Binary v1 envelopes; the Arrow IPC payload is unchanged. Cursor/control
 // metadata is separate so the server can share one encoded payload per batch.
+// Local capability shared only by the live consumer and native H2 transport.
+// Browser fetch ignores symbols. A response header alone cannot relax deadlines.
+export const QUIET_H2 = Symbol('boilstream.quietH2');
 export const BINARY_CONTENT_TYPE = 'application/vnd.boilstream.arrow-stream';
 export const BINARY_VERSION_HEADER = 'x-boilstream-stream-version';
 const MAX_ARROW = 16 * 1024 * 1024;
@@ -84,7 +87,8 @@ export class BinaryFrameDecoder {
       }
     }
   }
+  get betweenFrames() { return this.#stage === 0 && this.#part.used === 0; }
   finish() {
-    if (this.#stage !== 0 || this.#part.used !== 0) fail();
+    if (!this.betweenFrames) fail();
   }
 }
