@@ -20,11 +20,12 @@ new BoilStreamSnapshotConsumer("https://example.invalid/stream/snapshot", { getT
 
 // Routing accepts immutable deployment configuration, never a response-derived allowlist.
 const trustedOrigins: readonly string[] = ['https://owner.example'];
-const routing: import('../src/index.js').SnapshotConsumerOptions['ownerRouting'] = { allowedOrigins: trustedOrigins };
+const routing: import('../src/index.js').SnapshotConsumerOptions['ownerRouting'] = { allowedOrigins: trustedOrigins, initialOwner: trustedOrigins[0] };
 void routing;
 
 import { createHttp2Fetch } from 'boilstream-consumer/native';
 const nativeTransport = createHttp2Fetch({ allowedOrigins: trustedOrigins });
+nativeTransport.preconnect(trustedOrigins[0]);
 const nativeFetch: typeof globalThis.fetch = nativeTransport.fetch;
 const nativeStats: import('boilstream-consumer/native').Http2TransportStats = nativeTransport.stats();
 const drainingSessions: number = nativeStats.draining;
@@ -55,7 +56,7 @@ import { BoilStreamLiveConsumer } from 'boilstream-consumer';
 const live = new BoilStreamLiveConsumer('https://owner.example/stream/v3', {
   getToken: () => 'a'.repeat(64),
   serverTiming: true,
-  onLiveStart({ historyIncluded, previousCursor }) { const absent: false = historyIncluded; void [absent, previousCursor]; },
+  onLiveStart({ historyIncluded, previousCursor, ownerOrigin }) { const absent: false = historyIncluded; const hint: string | undefined = ownerOrigin; void [absent, previousCursor, hint]; },
   onBatch(_table, _cursor, { serverTiming, arrowIPC }) { const phases = serverTiming?.[0].pipeline_us; const raw: Uint8Array | undefined = arrowIPC; void [phases, raw]; },
   onRefreshRequired() {},
 });
@@ -77,3 +78,15 @@ const invalidResume: SnapshotConsumerOptions = { ...snapshotOptions, cursor: 'g1
 // @ts-expect-error Live subscriptions cannot resume a committed stream.
 const invalidLiveResume: import('../src/index.js').LiveConsumerOptions['getResumeCursor'] = () => undefined;
 void [invalidResume, invalidLiveResume];
+
+// One transport, independent request promises. Consume each body inside
+// its task so a batch larger than the peer's stream limit can progress.
+async function concurrentReads(pool: ReturnType<typeof createHttp2Fetch>, urls: readonly string[]) {
+  const requests: Promise<string>[] = urls.map(async url => {
+    const response = await pool.fetch(url);
+    return response.text();
+  });
+  const result: Promise<string[]> = Promise.all(requests);
+  return result;
+}
+void concurrentReads;

@@ -9,6 +9,15 @@ const run = (command,args) => execFileSync(command,args,{stdio:['ignore','pipe',
 
 export async function trustedBrowser(t,name,engine,dir,{cert,ca}) {
   if(name==='chromium') {
+    if (process.platform === 'darwin') {
+      // macOS Chromium uses the system keychain, not NSS. Pin only the
+      // ephemeral fixture key in this process and leave system trust alone.
+      const { X509Certificate, createHash } = await import('node:crypto');
+      const { readFileSync } = await import('node:fs');
+      const key = new X509Certificate(readFileSync(cert)).publicKey.export({ type: 'spki', format: 'der' });
+      const pin = createHash('sha256').update(key).digest('base64');
+      return engine.launch({ args: ['--ignore-certificate-errors-spki-list=' + pin] });
+    }
     // Trust this exact localhost peer, not a CA that could sign other sites.
     // Remove only our unique entry; preserve every existing NSS record.
     const old=join(homedir(),'.pki/nssdb');

@@ -18,7 +18,13 @@ async function fixture(t, options = {}) {
   const cert = readFileSync(process.env.SSE_TEST_CERT);
   const { handle, ...tls } = options;
   const server = createSecureServer({ cert, key: readFileSync(process.env.SSE_TEST_KEY), ...tls });
-  const sessions = new Set(), streams = [], requests = [];
+  // A preconnect can be cancelled before TLS creates an H2 session.
+  // Also retire accepted sockets that never reached the session event.
+  const sockets = new Set(), sessions = new Set(), streams = [], requests = [];
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
   let connections = 0;
   server.on('session', session => {
     connections++; sessions.add(session);
@@ -33,7 +39,12 @@ async function fixture(t, options = {}) {
     else { stream.resume(); stream.on('end', () => stream.end('{}')); }
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  t.after(async () => { for (const session of sessions) session.destroy(); await new Promise(resolve => server.close(resolve)); });
+  t.after(async () => {
+    const stopped = new Promise(resolve => server.close(resolve));
+    for (const session of sessions) session.destroy();
+    for (const socket of sockets) socket.destroy();
+    await stopped;
+  });
   return { server, origin: `https://127.0.0.1:${server.address().port}`, cert, sessions, streams, requests,
     get connections() { return connections; } };
 }
@@ -895,6 +906,160 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(f.connections, 1);
     assert.equal(f.requests.length, 320);
     assert.equal(pool.stats().counters.resets, 0);
+    await pool.close();
+    assertTransportDisposed(pool);
+  });
+}
+
+if (!process.env.SSE_TEST_UNTRUSTED) {
+  test('two parallel V3 opens, a write and snapshot coverage share three H2 slots', { timeout: 5000 }, async t => {
+    const { BoilStreamLiveConsumer, BoilStreamSnapshotConsumer } = await import('boilstream-consumer');
+    const { tableFromArrays, tableToIPC } = await import('apache-arrow');
+    const schema = tableToIPC(tableFromArrays({ value: new Float64Array(0) }), 'stream');
+    const liveIdentity = 'g1i.' + Buffer.alloc(37, 1).toString('base64url');
+    const cut = 'g1r.' + Buffer.alloc(4438, 2).toString('base64url');
+    const starts = [], paths = [], ids = [];
+    const f = await fixture(t, { settings: { maxConcurrentStreams: 3 }, handle(stream, headers) {
+      ids.push(stream.id);
+      paths.push(headers[':path']);
+      if (headers[':path'] === '/stream/v3') {
+        starts.push(stream);
+        // No response headers until both requests are in flight.
+        if (starts.length === 2) for (const live of starts) {
+          live.respond({ ':status': 200, ...liveHeaders, 'x-boilstream-live-identity': liveIdentity });
+          live.write(binaryEvent('live-ready', null, liveIdentity));
+        }
+      } else if (headers[':path'] === '/stream/snapshot') {
+        stream.respond({ ':status': 200, ...binaryHeaders, 'x-boilstream-live-identity': liveIdentity });
+        stream.write(binaryEvent('schema', schema));
+        stream.write(binaryEvent('snapshot-complete', null, cut)); // deliberately withhold END_STREAM
+      } else {
+        stream.resume();
+        stream.once('end', () => {
+          stream.respond({ ':status': 200, 'content-type': 'application/json' });
+          stream.end(headers[':path'] === '/stream/coverage' ? '{"covered":[]}' : '{"rows":1}');
+        });
+      }
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, maxStreams: 3, requestTimeoutMs: 1000 });
+    t.after(() => pool.close());
+    const access = { fetch: pool.fetch, maxRetries: 0, onRefreshRequired() {},
+      ownerRouting: { allowedOrigins: [], initialOwner: f.origin } };
+    const owners = [], grants = [token, 'b'.repeat(64)];
+    const clients = grants.map((grant, i) => new BoilStreamLiveConsumer(f.origin + '/stream/v3', {
+      ...access, getToken: () => grant, onBatch() {},
+      onLiveStart(info) { owners[i] = info.ownerOrigin; },
+    }));
+    t.after(() => clients.forEach(c => c.close()));
+    const runs = clients.map(c => c.run());
+    t.after(() => Promise.allSettled(runs));
+    await waitFor(() => owners[0] && owners[1]);
+    assert.deepEqual(owners, [f.origin, f.origin]);
+    const ack = await pool.fetch(f.origin + '/ingest', { method: 'POST',
+      body: tableToIPC(tableFromArrays({ value: Float64Array.of(42) }), 'stream') });
+    assert.deepEqual(await ack.json(), { rows: 1 });
+    const snapshot = new BoilStreamSnapshotConsumer(f.origin + '/stream/snapshot', {
+      ...access, ownerRouting: { allowedOrigins: [], initialOwner: owners[0] }, getToken: () => token,
+      onSnapshotStart() {}, onSnapshotDiscard() {}, onSnapshot() {},
+      async onSnapshotComplete(cursor) {
+        assert.deepEqual(await snapshot.compareCoverage(cursor, []), []);
+      },
+    });
+    await snapshot.run();
+    assert.equal(snapshot.cursor, cut);
+    assert.deepEqual(paths, ['/stream/v3', '/stream/v3', '/ingest', '/stream/snapshot', '/stream/coverage']);
+    assert.deepEqual(ids, [1, 3, 5, 7, 9]);
+    assert.equal(f.connections, 1);
+    assert.deepEqual(f.requests.map(h => h.authorization), grants.map(g => 'Bearer ' + g)
+      .concat([undefined, 'Bearer ' + token, 'Bearer ' + token]));
+    assert.ok(starts.every(s => !s.closed));
+    clients.forEach(c => c.close());
+    await Promise.all(runs);
+    await pool.close();
+    assertTransportDisposed(pool);
+  });
+}
+
+if (!process.env.SSE_TEST_UNTRUSTED) {
+  test('preconnect overlaps login without sending HTTP, evicting an owner or consuming a credit', { timeout: 5000 }, async t => {
+    const f = await fixture(t), other = await fixture(t);
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin, other.origin], ca: f.cert, maxOrigins: 1 });
+    t.after(() => pool.close());
+    for (const bad of [f.origin + '/stream/v3', 'https://other.invalid', f.origin + '?token']) {
+      assert.throws(() => pool.preconnect(bad), { code: 'invalid_endpoint' });
+    }
+    pool.preconnect(f.origin);
+    pool.preconnect(f.origin + '/');
+    pool.preconnect(other.origin);
+    await waitFor(() => pool.stats().accepting === 1);
+    assert.equal(pool.stats().counters.streamsCreated, 0);
+    assert.equal(f.requests.length + other.connections, 0);
+    const responses = await Promise.all([0, 1].map(() => pool.fetch(f.origin + '/stream/v3', streamOptions)));
+    assert.equal(f.connections, 1);
+    assert.equal(f.streams.length, 2);
+    await Promise.all(responses.map(r => r.body.cancel()));
+    await pool.close();
+    assert.throws(() => pool.preconnect(f.origin), { code: 'pool_closed' });
+    assertTransportDisposed(pool);
+  });
+
+  test('preconnect races real traffic, expires idle, and closes during handshake', { timeout: 5000 }, async t => {
+    const f = await fixture(t);
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, idleTimeoutMs: 100 });
+    t.after(() => pool.close());
+    pool.preconnect(f.origin);
+    const reply = await pool.fetch(f.origin + '/stream/owner');
+    assert.equal(await reply.text(), '{}');
+    assert.equal(f.connections, 1);
+    await waitFor(() => pool.stats().origins === 0 && pool.stats().sessions === 0);
+    pool.preconnect(f.origin);
+    await pool.close();
+    assertTransportDisposed(pool);
+  });
+}
+
+if (!process.env.SSE_TEST_UNTRUSTED) {
+  test('N concurrent promises receive independent reversed responses while V3 stays open', { timeout: 5000 }, async t => {
+    const n = 16, waiting = [], received = [];
+    let live;
+    const f = await fixture(t, { settings: { maxConcurrentStreams: n + 1 }, handle(stream, headers) {
+      if (headers[':path'] === '/stream/v3') {
+        live = stream;
+        stream.respond({ ':status': 200, ...liveHeaders });
+        stream.write(binaryEvent('live-ready', null, ready));
+        return;
+      }
+      const index = Number(headers['x-index']);
+      received.push({ index, id: stream.id, session: stream.session });
+      waiting[index] = stream;
+      if (received.length !== n) return;
+      for (let i = n - 1; i >= 0; --i) {
+        if (i === 3) { waiting[i].close(constants.NGHTTP2_CANCEL); continue; }
+        waiting[i].respond({ ':status': i === 9 ? 429 : 200 });
+        waiting[i].end(String(i));
+      }
+      live.write(binaryEvent('heartbeat'));
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, maxStreams: n + 1, requestTimeoutMs: 1500 });
+    t.after(() => pool.close());
+    const subscription = await pool.fetch(f.origin + '/stream/v3', { headers: { accept: liveHeaders['content-type'] } });
+    const reader = subscription.body.getReader();
+    assert.deepEqual(Buffer.from((await reader.read()).value), binaryEvent('live-ready', null, ready));
+    const tasks = Array.from({ length: n }, async (_, index) => {
+      const response = await pool.fetch(f.origin + '/stream/owner', { headers: { 'x-index': String(index) } });
+      return [response.status, await response.text()];
+    });
+    const results = await Promise.allSettled(tasks);
+    assert.equal(f.connections, 1);
+    assert.equal(received.length, n);
+    assert.equal(new Set(received.map(r => r.id)).size, n);
+    assert.ok(received.every(r => r.session === live.session && r.id !== live.id));
+    for (const [i, result] of results.entries()) {
+      if (i === 3) assert.equal(result.status, 'rejected');
+      else assert.deepEqual(result, { status: 'fulfilled', value: [i === 9 ? 429 : 200, String(i)] });
+    }
+    assert.deepEqual(Buffer.from((await reader.read()).value), binaryEvent('heartbeat'));
+    await reader.cancel();
     await pool.close();
     assertTransportDisposed(pool);
   });

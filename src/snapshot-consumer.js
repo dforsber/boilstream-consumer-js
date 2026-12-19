@@ -4,7 +4,7 @@ import { DiscoverySeeds } from './recovery.js';
 import { createParser } from 'eventsource-parser';
 import { decodeArrowIPC, decodeBinaryArrowIPC } from './decoder.js';
 import { BinaryFrameDecoder, BINARY_CONTENT_TYPE, BINARY_VERSION_HEADER } from './binary-frame.js';
-import { ownerRoutingPolicy, decodeOwnerRoute, responseAction, retryDelayMs, reconnectDelayMs } from './stream-routing.js';
+import { ownerRoutingPolicy, trustedOwnerOrigin, decodeOwnerRoute, responseAction, retryDelayMs, reconnectDelayMs } from './stream-routing.js';
 
 /** Stable, redacted errors: never include credentials, response bodies or URLs. */
 export class StreamError extends Error {
@@ -107,7 +107,7 @@ export class BoilStreamSnapshotConsumer {
   #url; #options; #fetch; #controller = new AbortController();
   #cursor; #schema = null; #running = false; #provisional = false;
   #handover; #admittedOwner;
-  #progress = 0; #routing; #reauthenticateStream = false; #comparing = false;
+  #progress = 0; #routing; #coverageCut; #reauthenticateStream = false; #comparing = false;
 
   constructor(url, options) {
     let endpoint;
@@ -143,6 +143,11 @@ export class BoilStreamSnapshotConsumer {
       this.#routing = ownerRoutingPolicy(endpoint.href, o.ownerRouting);
       if (!this.#routing) fail('invalid_owner_routing');
       if (o.mode === 'legacy') this.#routing.discoveryUrl = endpoint.origin + '/stream/v2/owner';
+      const hint = o.ownerRouting.initialOwner;
+      if (hint !== undefined) {
+        this.#routing.initialOwner = trustedOwnerOrigin(hint, this.#routing.trustedOrigins);
+        if (!this.#routing.initialOwner || o.mode === 'legacy') fail('invalid_owner_routing');
+      }
       const seeds = o.ownerRouting.seeds;
       if (seeds !== undefined && !(seeds instanceof DiscoverySeeds)) fail('invalid_owner_routing');
       this.#routing.seeds = seeds;
@@ -231,6 +236,10 @@ export class BoilStreamSnapshotConsumer {
     // Capture input synchronously so caller mutation cannot change a retry.
     const count = live.length, body = JSON.stringify({ history, live });
     this.#comparing = true;
+    // A verified terminal frame identifies the owner for this comparison only.
+    // No credential, mutable route or retry state is shared between readers.
+    let reuseOwner = this.#coverageCut === history;
+    if (reuseOwner) this.#coverageCut = undefined;
     let endpoint = this.#url, reauthenticate = false;
     try {
       return await this.#retry(async unauthorized => {
@@ -243,14 +252,15 @@ export class BoilStreamSnapshotConsumer {
         let response;
         try {
           const token = await credential(o, controller, unauthorized);
-          if (this.#routing && !reauthenticate) endpoint = await this.#discover(token, controller);
+          if (this.#routing && !reauthenticate && !reuseOwner) endpoint = await this.#discover(token, controller);
+          reuseOwner = false;
           response = await io(() => this.#fetch(new URL('/stream/coverage', endpoint).href, {
             method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
             body, signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
           }), controller, o.ioTimeoutMs, discardResponse);
           if (response.status === 401) reauthenticate = true;
           else if (response.status === 200 || response.status === 421) reauthenticate = false;
-          this.#checkResponse(response, false);
+          this.#checkResponse(response);
           const text = await finiteJson(response, controller, o.ioTimeoutMs, 32768, 'invalid_coverage');
           let result;
           try { result = JSON.parse(text); } catch { fail('invalid_coverage'); }
@@ -269,17 +279,14 @@ export class BoilStreamSnapshotConsumer {
     } finally { this.#comparing = false; }
   }
 
-  #checkResponse(response, stream) {
+  #checkResponse(response) {
     if (response.redirected) fail('http_refused');
     switch (responseAction(response.status)) {
       case 'accept':
-        if (stream) this.#reauthenticateStream = false;
         return;
       case 'reauthenticate':
-        this.#reauthenticateStream = stream;
         throw new Retry(true);
       case 'retry':
-        if (stream && response.status === 421) this.#reauthenticateStream = false;
         throw new Retry(false, retryDelayMs(
           response.headers.get('x-retry-after-ms'), response.headers.get('retry-after'), Date.now()));
       default: fail('http_refused');
@@ -300,7 +307,7 @@ export class BoilStreamSnapshotConsumer {
         method: 'GET', headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
         signal: controller.signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
       }), controller, o.ioTimeoutMs, discardResponse);
-      this.#checkResponse(response, false);
+      this.#checkResponse(response);
       const text = await finiteJson(response, controller, o.ioTimeoutMs, 4096, 'invalid_owner_route');
       const endpoint = decodeOwnerRoute(text, this.#routing.trustedOrigins);
       if (!endpoint) fail('invalid_owner_route');
@@ -332,7 +339,11 @@ export class BoilStreamSnapshotConsumer {
       const token = await credential(o, controller, unauthorized);
       // A 401 refresh retries that same authority; it never probes another owner.
       if (this.#routing && !this.#reauthenticateStream) {
-        this.#url = await this.#discover(token, controller);
+        // One authenticated attempt only. Reconnects and misdirection go
+        // through discovery, even if the caller supplied a stale hint.
+        const hint = this.#routing.initialOwner;
+        this.#routing.initialOwner = undefined;
+        this.#url = hint ? hint + streamPath(o.mode) : await this.#discover(token, controller);
       }
       const ownerOrigin = new URL(this.#url).origin;
       if (this.#handover && this.#admittedOwner && this.#admittedOwner !== ownerOrigin) {
@@ -347,7 +358,9 @@ export class BoilStreamSnapshotConsumer {
       response = await io(() => this.#fetch(this.#url, {
         method: 'GET', headers, signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
       }), controller, o.ioTimeoutMs, discardResponse);
-      this.#checkResponse(response, true);
+      if (response.status === 401) this.#reauthenticateStream = true;
+      else if (response.status === 200 || response.status === 421) this.#reauthenticateStream = false;
+      this.#checkResponse(response);
       if (response.headers.get(binary ? BINARY_VERSION_HEADER : 'x-boilstream-sse-version') !== (liveMode ? '3' : legacy && !binary ? '2' : '1') ||
           response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== (binary ? BINARY_CONTENT_TYPE : 'text/event-stream') || !response.body) fail('protocol_mismatch');
       const historyIdentity = response.headers.get('x-boilstream-live-identity') ?? undefined;
@@ -430,7 +443,8 @@ export class BoilStreamSnapshotConsumer {
               // Only an installed companion snapshot counts as recovery here.
               let applied = false;
               await this.#callback('onLiveStart', { cursor: id, previousCursor: this.#cursor,
-                historyIncluded: false, signal: this.#controller.signal,
+                ...(this.#routing && { ownerOrigin }),
+                historyIncluded: false, signal,
                 markSnapshotApplied: () => {
                   if (!applied && !signal.aborted) {
                     applied = true;
@@ -482,7 +496,16 @@ export class BoilStreamSnapshotConsumer {
             if (timing && kind !== 'batch') fail('invalid_timing');
             if (kind === 'snapshot-complete') {
               if (liveMode || stage !== 'snapshot' || !cursorValid(id) || data !== '{}') fail('invalid_snapshot');
-              await this.#callback('onSnapshotComplete', id, { signal: this.#controller.signal, liveIdentity: historyIdentity, governed: privateHistory });
+              // Free the finite H2 slot before the callback can await coverage.
+              // Legacy responses continue delivering batches on this reader.
+              if (!legacy) {
+                void reader.cancel().catch(() => {});
+                if (this.#controller.signal.aborted) return;
+                if (privateHistory && this.#routing) this.#coverageCut = id;
+              }
+              try {
+                await this.#callback('onSnapshotComplete', id, { signal: this.#controller.signal, liveIdentity: historyIdentity, governed: privateHistory });
+              } finally { this.#coverageCut = undefined; }
               this.#cursor = id;
               this.#provisional = false;
               if (legacy) {

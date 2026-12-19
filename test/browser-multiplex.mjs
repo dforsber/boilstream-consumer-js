@@ -38,6 +38,7 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
   const owners = [0, 0, 1], endpoints = [], live = new Map(), requests = [], admitted = [];
   const maximum = [0, 0], sockets = [new Set(), new Set()], connectionCounts = [0, 0];
   let staleRoute = false;
+  const startup = [];
   for (const owner of [0, 1]) {
     const server = createSecureServer({ key: readFileSync(pair.key), cert: readFileSync(pair.cert) });
     server.on('session', session => {
@@ -66,7 +67,9 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
       if (topic < 0) { respond(403, ''); return; }
       requests.push({ owner, topic, path: path.startsWith('/ingest/') ? '/ingest' : path,
         cursor: headers['last-event-id'], connection: stream.session.fixtureId, protocol: stream.session.alpnProtocol });
-      if (path === '/stream/owner') {
+      if (path === '/fixture/bootstrap' && owner === 0 && topic === 0) {
+        respond(200, JSON.stringify({ initialOwner: endpoints[0] }), { 'content-type': 'application/json' });
+      } else if (path === '/stream/owner') {
         const route = topic === 1 && staleRoute ? 0 : owners[topic];
         if (topic === 1) staleRoute = false;
         respond(200, JSON.stringify({ protocol: 'boilstream-http-stream-route-v1', endpoint: endpoints[route] }),
@@ -74,13 +77,24 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
       } else if (owners[topic] !== owner) {
         respond(421, JSON.stringify({ error: 'wrong_owner' }), { 'content-type': 'application/json' });
       } else if (path === '/stream/v3') {
-        respond(200, undefined, { ...binaryHeaders, 'x-boilstream-stream-version':'3' });
-        live.set(topic, { stream, owner });
-        maximum[owner] = Math.max(maximum[owner], [...live.values()].filter(value => value.owner === owner).length);
-        stream.once('close', () => { if (live.get(topic)?.stream === stream) live.delete(topic); });
-        stream.write(frame('live-ready', null, identity+'3.0000000000000000'));
-        stream.write(frame('schema', schema));
-        if (!headers['last-event-id']) stream.write(frame('batch', encode([topic]), marker(1)));
+        // A serialized client cannot pass this barrier. Both subscriptions
+        // have to reach the owner before it sends either set of headers.
+        if (owner === 0 && !headers['last-event-id']) {
+          startup.push(admit);
+          if (startup.length === 2) startup.forEach(open => open());
+        } else admit();
+        function admit() {
+          respond(200, undefined, { ...binaryHeaders, 'x-boilstream-stream-version':'3' });
+          live.set(topic, { stream, owner });
+          maximum[owner] = Math.max(maximum[owner], [...live.values()].filter(value => value.owner === owner).length);
+          stream.once('close', () => { if (live.get(topic)?.stream === stream) live.delete(topic); });
+          stream.write(frame('live-ready', null, identity+'3.0000000000000000'));
+          stream.write(frame('schema', schema));
+          if (!headers['last-event-id']) stream.write(frame('batch', encode([topic]), marker(1)));
+        }
+      } else if (path === '/stream/snapshot') {
+        respond(200, Buffer.concat([frame('schema', schema), frame('snapshot', encode([topic])),
+          frame('snapshot-complete', null, 'r1.fixture')]), binaryHeaders);
       } else if (path.startsWith('/ingest/')) {
         const chunks = [];
         stream.on('data', chunk => chunks.push(chunk));
@@ -107,14 +121,18 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
   await page.goto(appOrigin);
   await page.evaluate(async ({ endpoints, tokens }) => {
     const { BoilStreamSubscriptions, BoilStreamLiveConsumer } = await import('/src/index.js');
-    const state = window.fixture = { rows: [[], [], []], starts: [0, 0, 0], consumers: [], errors: [], discards: 0, refreshes: 0 };
+    const { initialOwner } = await fetch(endpoints[0] + '/fixture/bootstrap', {
+      credentials: 'omit', redirect: 'error', headers: { authorization: 'Bearer ' + tokens[0] },
+    }).then(response => response.json());
+    const state = window.fixture = { rows: [[], [], []], starts: [0, 0, 0], consumers: [], origins: [], errors: [], discards: 0, refreshes: 0 };
     state.manager = new BoilStreamSubscriptions({
       subscription(topic) {
         const index = Number(topic);
         return { url: `${endpoints[0]}/stream/v3`, options: {
-          getToken: () => tokens[index], ownerRouting: { allowedOrigins: endpoints },
+          getToken: () => tokens[index], ownerRouting: { allowedOrigins: endpoints, initialOwner: index < 2 ? initialOwner : undefined },
           mode: 'live',
-          onLiveStart({ historyIncluded }) {
+          onLiveStart({ historyIncluded, ownerOrigin }) {
+            state.origins[index] = ownerOrigin;
             if (historyIncluded) throw new Error('unexpected history');
             state.starts[index]++;
           },
@@ -142,7 +160,29 @@ export async function multiplex(resources, t, name, engine, dir, pair) {
     assert.deepEqual(ack, { rows: 1 });
     await page.waitForFunction(({ topic, expected }) => window.fixture.consumers[topic].cursor === expected, { topic, expected: marker(2) });
   };
+  const rows = await page.evaluate(async ({ endpoints, token }) => {
+    const { BoilStreamSnapshotConsumer } = await import('/src/index.js');
+    const values = [];
+    const snapshot = new BoilStreamSnapshotConsumer(endpoints[0] + '/stream/snapshot', {
+      ownerRouting: { allowedOrigins: endpoints, initialOwner: window.fixture.origins[0] },
+      getToken: () => token, maxRetries: 0,
+      onSnapshotStart() {}, onSnapshotDiscard() {}, onRefreshRequired() {}, onSnapshotComplete() {},
+      onSnapshot(table) { values.push(...table.getChild('value')); },
+    });
+    await snapshot.run();
+    return values;
+  }, { endpoints, token: tokens[0] });
+  assert.deepEqual(rows, [0]);
+  assert.equal(live.size, 3);
   await post(0);
+  const local = requests.filter(r => r.topic < 2);
+  assert.deepEqual(local.map(r => r.path), ['/fixture/bootstrap', '/stream/v3', '/stream/v3', '/stream/snapshot', '/ingest']);
+  assert.equal(new Set(local.slice(0, 4).map(r => r.connection)).size, 1, 'warm owner must multiplex live and snapshot');
+  // Linux WebKit can choose a fresh TLS session for non-idempotent POSTs.
+  // Fetch cannot select a socket. Verify one ACK and one live echo everywhere.
+  if (name !== 'webkit') assert.equal(local[4].connection, local[0].connection);
+  t.diagnostic(name + ' warm owner socket IDs (bootstrap, two V3, snapshot, write) ' + local.map(r => r.connection).join('/'));
+  assert.equal(requests.filter(r => r.topic === 2 && r.path === '/stream/owner').length, 1);
   await page.evaluate(() => window.fixture.manager.set({ principal: 'fixture', generation: 1, topics: ['1', '2'] }));
   await until(() => !live.has(0));
   assert.equal(live.size, 2);

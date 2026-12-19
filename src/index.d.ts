@@ -24,9 +24,16 @@ export interface SnapshotConsumerOptions {
   format?: 'binary' | 'sse';
   /** Maximum binary Arrow payload; defaults to 16 MiB. Checked before buffering. */
   maxArrowBytes?: number;
-  /** Discover before each attempt. HTTPS origins are exact, canonical trust entries;
+  /** Discover unless given a first-attempt owner. HTTPS origins are exact, canonical trust entries;
    * the constructor's origin is also trusted. Omit to keep manual endpoint routing. */
-  ownerRouting?: { allowedOrigins: readonly string[]; seeds?: DiscoverySeeds; handover?: HandoverSession };
+  ownerRouting?: {
+    allowedOrigins: readonly string[];
+    /** Trusted origin from authenticated bootstrap or the same topic's live admission.
+     * Only for V3 and finite snapshots. A hint never extends allowedOrigins. */
+    initialOwner?: string;
+    seeds?: DiscoverySeeds;
+    handover?: HandoverSession;
+  };
   /** An admitted stream ended unexpectedly. Silent on completion or close. */
   onTransportLost?: () => void;
   getToken: (context: { signal: AbortSignal; unauthorized: boolean }) => string | Promise<string>;
@@ -64,7 +71,11 @@ export interface LiveConsumerOptions extends Omit<SnapshotConsumerOptions,
   /** Called on every new tail before batches. No missed interval is replayed.
    * Start any desired history request independently; do not assume storage visibility. */
   onLiveStart(details: { cursor: LiveCursor; previousCursor: LiveCursor | undefined;
-    historyIncluded: false; signal: AbortSignal;
+    historyIncluded: false;
+    /** Ends with this admission, including before a reconnect. Guard background cache work with it. */
+    signal: AbortSignal;
+    /** Admitted origin when using ownerRouting. May seed this admission's companion snapshot. */
+    ownerOrigin?: string;
     /** Report a successfully installed companion snapshot for this tail attempt.
      * Resets consecutive transport failures even on a quiet topic.
      * Does not advance a cursor. Calls after disconnect have no effect. */

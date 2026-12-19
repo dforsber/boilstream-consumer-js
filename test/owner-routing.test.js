@@ -217,3 +217,97 @@ test('one discovery per attempt, sharing only workspace seed preference', async 
   await assert.rejects(read(new DiscoverySeeds(), 0), {code:'retry_exhausted'});
   assert.deepEqual(calls, ['https://seed.example',owner,'https://other.example','https://seed.example']);
 });
+
+test('initial owner cannot expand deployment trust or bypass legacy discovery', () => {
+  for (const initialOwner of [null, 1, '', 'http://owner.example', owner + '/stream/v3',
+    owner + ':444', owner + '?', owner + '#', 'https://other.example', 'https://alice@owner.example']) {
+    assert.throws(() => new BoilStreamSnapshotConsumer(seed, options({
+      ownerRouting: { allowedOrigins: [owner], initialOwner },
+    })), { code: 'invalid_owner_routing' });
+  }
+  assert.throws(() => new BoilStreamSnapshotConsumer(seed.replace('v3', 'v2'), options({
+    mode: 'legacy', ownerRouting: { allowedOrigins: [owner], initialOwner: owner },
+  })), { code: 'invalid_owner_routing' });
+});
+
+test('one-shot hint falls back to trusted discovery on refusal or loss without changing the cursor', async () => {
+  for (const status of [421, 503, 0]) {
+    const calls = [], cursors = [];
+    const routing = { allowedOrigins: [owner], initialOwner: 'https://OWNER.example:443/' };
+    const client = new BoilStreamSnapshotConsumer(seed, options({
+      ownerRouting: routing, cursor: marker, maxRetries: 1,
+      fetch: async (url, init) => {
+        calls.push(url);
+        if (url.endsWith('/owner')) return route('https://seed.example');
+        cursors.push(new Headers(init.headers).get('last-event-id'));
+        if (!status) throw Error('offline');
+        return new Response(null, { status });
+      },
+    }));
+    routing.initialOwner = 'https://other.example';
+    await assert.rejects(client.run(), { code: 'retry_exhausted' });
+    assert.deepEqual(calls, [owner + '/stream/v3', 'https://seed.example/stream/owner', seed]);
+    assert.deepEqual(cursors, [marker, marker]);
+  }
+});
+
+test('hinted credentials refresh at the same owner and stop on denial', async () => {
+  const calls = [], refreshed = [];
+  const client = new BoilStreamSnapshotConsumer(seed, options({
+    ownerRouting: { allowedOrigins: [owner], initialOwner: owner }, maxRetries: 3,
+    getToken({ unauthorized }) { refreshed.push(unauthorized); return unauthorized ? 'b'.repeat(64) : token; },
+    fetch: async (url, init) => {
+      calls.push([url, new Headers(init.headers).get('authorization')]);
+      return new Response(null, { status: calls.length === 1 ? 401 : 403 });
+    },
+  }));
+  await assert.rejects(client.run(), { code: 'http_refused' });
+  assert.deepEqual(refreshed, [false, true]);
+  assert.deepEqual(calls, [token, 'b'.repeat(64)].map(t => [owner + '/stream/v3', 'Bearer ' + t]));
+});
+
+test('a concurrent coverage 401 cannot unpin an independent V3 credential refresh', { timeout: 2000 }, async () => {
+  const calls = [], refresh = Promise.withResolvers(), resume = Promise.withResolvers();
+  let posts = 0, streams = 0;
+  const client = new BoilStreamSnapshotConsumer(seed, options({
+    maxRetries: 2, ioTimeoutMs: 1000,
+    ownerRouting: { allowedOrigins: [owner], initialOwner: owner },
+    async getToken({ unauthorized }) {
+      if (unauthorized && !posts) { refresh.resolve(); await resume.promise; }
+      return token;
+    },
+    fetch: async url => {
+      calls.push(url);
+      if (url.endsWith('/owner')) return route('https://seed.example');
+      if (url.endsWith('/coverage')) return ++posts === 1
+        ? new Response(null, { status: 401 }) : Response.json({ covered: [] });
+      return new Response(null, { status: ++streams === 1 ? 401 : 403 });
+    },
+  }));
+  const run = assert.rejects(client.run(), { code: 'http_refused' });
+  await refresh.promise;
+  assert.deepEqual(await client.compareCoverage('g1r.' + Buffer.alloc(4438).toString('base64url'), []), []);
+  resume.resolve();
+  await run;
+  assert.deepEqual(calls, [owner + '/stream/v3', 'https://seed.example/stream/owner',
+    'https://seed.example/stream/coverage', 'https://seed.example/stream/coverage', owner + '/stream/v3']);
+});
+
+test('429 respects the retry floor and budget without credential refresh or changing the applied cursor', async () => {
+  const attempts = [], tokens = [], cursors = [];
+  const client = new BoilStreamSnapshotConsumer(seed, options({
+    cursor: marker, maxRetries: 1, retryMaxMs: 200,
+    getToken({ unauthorized }) { tokens.push(unauthorized); return token; },
+    fetch: async (url, init) => {
+      if (url.endsWith('/owner')) return route(owner);
+      attempts.push(performance.now());
+      cursors.push(new Headers(init.headers).get('last-event-id'));
+      return new Response(null, { status: 429, headers: { 'x-retry-after-ms': '40', 'retry-after': '1' } });
+    },
+  }));
+  await assert.rejects(client.run(), { code: 'retry_exhausted' });
+  assert.deepEqual(cursors, [marker, marker]);
+  assert.deepEqual(tokens, [false, false]);
+  assert.ok(attempts[1] - attempts[0] >= 38);
+  assert.equal(client.cursor, marker);
+});

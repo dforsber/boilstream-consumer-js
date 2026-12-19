@@ -39,6 +39,8 @@ export declare function createHttp2Fetch(options: Http2FetchOptions): {
   /** Fetch subset: string/URL, GET/POST/OPTIONS, Headers, AbortSignal, bytes/string/
    * ReadableStream body. Credentials omitted; redirects rejected; no retries. */
   fetch: typeof globalThis.fetch;
+  /** Best effort TLS/H2 setup for one configured HTTPS origin. Sends no HTTP request. */
+  preconnect(origin: string): void;
   close(): Promise<void>;
   stats(): Http2TransportStats;
 };

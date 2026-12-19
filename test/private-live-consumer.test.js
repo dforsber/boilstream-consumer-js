@@ -183,3 +183,30 @@ test('stale acknowledgements and unaided admissions cannot extend the retry budg
     assert.equal(client.cursor, undefined);
   }
 });
+
+test('cache work belongs to one admitted tail and cannot publish after reconnect or logout', async () => {
+  const admissions = [], pending = [], painted = [];
+  const page = Promise.withResolvers();
+  let requests = 0, batches = 0;
+  const client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+    maxRetries: 1, retryMinMs: 1, retryMaxMs: 1,
+    fetch: async () => response(++requests === 1 ? events.slice(0, 1) : events),
+    onLiveStart({ signal }) {
+      const index = admissions.push(signal);
+      pending.push(page.promise.then(() => {
+        if (!signal.aborted) painted.push(index);
+      }));
+    },
+    async onBatch() {
+      batches++;
+      // The first page finishes late. Only the new admission may use it.
+      page.resolve();
+      await Promise.all(pending);
+      client.close();
+    },
+  }));
+  await client.run();
+  assert.equal(batches, 1);
+  assert.deepEqual(painted, [2]);
+  assert.ok(admissions.every(s => s.aborted));
+});

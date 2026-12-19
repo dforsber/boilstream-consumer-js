@@ -143,3 +143,25 @@ test('retry restarts the entire finite snapshot and discards incomplete rows', a
   assert.deepEqual(calls, ['begin','rows','discard','begin','rows','commit']);
   assert.equal(client.cursor, cut);
 });
+
+test('coverage reuses only the in-progress snapshot cut and rediscovers on 421', async () => {
+  const seed = 'https://seed.invalid', owner = 'https://owner.invalid', calls = [];
+  let comparisons = 0;
+  const client = new BoilStreamSnapshotConsumer(seed + '/stream/snapshot', options({
+    maxRetries: 1, retryMinMs: 1, retryMaxMs: 1, ownerRouting: { allowedOrigins: [owner] },
+    fetch: async url => {
+      calls.push(url);
+      if (url.endsWith('/owner')) return Response.json({ protocol: 'boilstream-http-stream-route-v1', endpoint: owner });
+      if (url.endsWith('/snapshot')) return response(events);
+      return ++comparisons === 1 ? new Response(null, { status: 421 }) : Response.json({ covered: [] });
+    },
+    async onSnapshotComplete(cursor) {
+      assert.deepEqual(await client.compareCoverage(cursor, []), []);
+      assert.deepEqual(await client.compareCoverage(next, []), []);
+    },
+  }));
+  await client.run();
+  await client.compareCoverage(cut, []);
+  const probe = seed + '/stream/owner', compare = owner + '/stream/coverage';
+  assert.deepEqual(calls, [probe, owner + '/stream/snapshot', compare, probe, compare, probe, compare, probe, compare]);
+});

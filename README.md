@@ -180,7 +180,7 @@ Chromium, Firefox and WebKit. Local fixtures do not qualify a deployed cluster.
 ### Direct owner discovery
 
 Set `ownerRouting: { allowedOrigins: ['https://owner-a.example', 'https://owner-b.example'] }`
-on either Fetch client to discover before each connection attempt. The
+on either Fetch client to discover the owner by default. The
 constructor URL identifies the trusted discovery seed (`/stream/owner`); its
 origin is automatically trusted. Additional entries must be explicit HTTPS origins
 from deployment configuration. Omit the option for manually addressed streams.
@@ -191,6 +191,43 @@ invalidating the applied cursor. A 401 permits one credential refresh at the sam
 endpoint; 403 stops. Discovery bodies are limited to 4 KiB and one I/O deadline.
 Cancellation disposes response bodies, including fetch responses that arrive late.
 This adds no SSE framing or cursor format and makes no browser TCP-count guarantee.
+
+### Parallel startup and local history
+
+Start the account check, local database open and optional data handshake together.
+Node callers can call `transport.preconnect(configuredOrigin)` once per login
+while the account check is pending. This best-effort operation sends no HTTP
+request or credentials. Pass only a known, trusted HTTPS origin. Close the pool
+on logout or a failed login. Browser Fetch controls its own sockets.
+
+After the account service verifies the session, membership and destination,
+supply a distinct read grant per topic. Use one `BoilStreamSubscriptions.set`
+with both authorized topics or start both readers without awaiting one reader's
+`run()` before starting the other. The promise lasts for the subscription.
+Use the same fetch transport for directory, selected conversation and writes.
+Different owners use separate connections. A POST response and its V3 echo
+can arrive in either order. Never replay a write on a network failure.
+
+Set `ownerRouting.initialOwner` from authenticated routing information for
+this login and topic. The hint must already be trusted by the deployment.
+A malformed or unlisted hint fails before credential acquisition. Omitting
+the hint preserves discovery. The first V3 or snapshot GET uses the hint
+once. A 401 refresh stays on that owner, a 403 stops, and a 421 returns to
+discovery. A later reconnect discovers again. Hints grant no write access.
+
+Inside `onLiveStart`, use `ownerOrigin` as the companion snapshot's
+`initialOwner` for the same topic and login. Start history in the background.
+The callback's `signal` aborts when this admission ends, including before
+reconnect. Check it before publishing an asynchronous page. Verify the current
+read scope and coverage before showing cached rows. A local cursor, ready
+event or remembered login alone cannot establish that proof. Preserve new
+events, edits and deletions while merging a verified page.
+
+V3 still returns `historyIncluded: false`. For governed reads, the first
+`compareCoverage` for the exact cut during `onSnapshotComplete` uses that
+snapshot's admitted owner with a fresh credential lookup. The finite reader
+releases its stream slot first. A failed comparison must not activate staging.
+No cross-login route, grant or history cache is maintained by this SDK.
 
 ### Native shared HTTP/2 transport
 
@@ -203,6 +240,29 @@ const transport = createHttp2Fetch({ allowedOrigins: ['https://owner.example'] }
 // await transport.fetch('https://owner.example/ingest/<token>', { method: 'POST', body: arrowBytes });
 // await transport.close() during logout/process shutdown.
 ```
+
+Each call returns an independent promise. Start finite reads together and
+consume the body within each task to release its slot even when the batch
+exceeds the peer's stream limit. Use a separate abort signal per request.
+HTTP errors resolve with a status. Transport failures reject the promise.
+
+```ts
+const requests: Promise<string>[] = reads.map(async ({ url, headers, signal }) => {
+  const response = await transport.fetch(url, { headers, signal });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(String(response.status));
+  }
+  return response.text();
+});
+const results = await Promise.allSettled(requests);
+```
+
+Use the stream consumers for unbounded responses. Keep their run promises
+out of the batch that gates first paint. The transport uses Node's built-in
+HTTP/2 implementation. In browsers the SDK uses Fetch. In the TLS fixture,
+Chromium and Firefox multiplexed both reads and the write. Linux WebKit
+multiplexed the reads and chose a second connection for the POST.
 
 One pool has one immutable TLS configuration and one accepting connection per
 canonical origin. GOAWAY may temporarily retain one draining connection beside

@@ -277,6 +277,34 @@ export function createHttp2Fetch(options = {}) {
     }
   }
 
+  function entryFor(origin) {
+    let entry = origins.get(origin);
+    if (!entry) {
+      if (origins.size >= limits.maxOrigins) {
+        const idleEntry = [...origins.values()].find(value => value.active === 0 && value.queue.length === 0);
+        if (!idleEntry) throw refuse('origin_limit');
+        clearTimeout(idleEntry.idle); origins.delete(idleEntry.origin);
+        for (const holder of idleEntry.sessions) holder.session.destroy();
+      }
+      if (sessions.size >= limits.maxOrigins * 2) throw refuse('origin_limit');
+      entry = { origin, current: null, sessions: new Set(), queue: [], active: 0, live: 0, idle: undefined };
+      origins.set(origin, entry);
+    }
+    return entry;
+  }
+
+  // Best effort only. Do not send a request, evict another owner, or hold
+  // a stream slot while the caller obtains fresh grants.
+  function preconnect(value) {
+    if (closed) throw failure('pool_closed');
+    const origin = trustedOwnerOrigin(value, trusted);
+    if (!origin) throw failure('invalid_endpoint');
+    if (origins.has(origin) || origins.size >= limits.maxOrigins || sessions.size >= limits.maxOrigins * 2) return;
+    const entry = entryFor(origin);
+    newSession(entry);
+    idle(entry);
+  }
+
   async function fetch(input, init = {}) {
     if (closed) throw failure('pool_closed');
     if (!init || typeof init !== 'object' || Array.isArray(init)) throw failure('unsupported_request');
@@ -315,18 +343,7 @@ export function createHttp2Fetch(options = {}) {
     for (const [key, value] of headers) { if (key.startsWith(':')) throw failure('invalid_headers'); outgoing[key] = value; headerBytes += key.length + value.length; }
     if (headerBytes > 16384) throw failure('header_limit');
     if (pendingCount() >= limits.maxPending || pendingBytes + bytes > limits.maxPendingBytes) throw refuse('queue_full');
-    let entry = origins.get(url.origin);
-    if (!entry) {
-      if (origins.size >= limits.maxOrigins) {
-        const idleEntry = [...origins.values()].find(value => value.active === 0 && value.queue.length === 0);
-        if (!idleEntry) throw refuse('origin_limit');
-        clearTimeout(idleEntry.idle); origins.delete(idleEntry.origin);
-        for (const holder of idleEntry.sessions) holder.session.destroy();
-      }
-      if (sessions.size >= limits.maxOrigins * 2) throw refuse('origin_limit');
-      entry = { origin: url.origin, current: null, sessions: new Set(), queue: [], active: 0, live: 0, idle: undefined };
-      origins.set(url.origin, entry);
-    }
+    const entry = entryFor(url.origin);
     clearTimeout(entry.idle);
     return new Promise((resolve, reject) => {
       const task = { headers: outgoing, body, bytes, signal, resolve, reject,
@@ -358,5 +375,5 @@ export function createHttp2Fetch(options = {}) {
     await Promise.all(remaining.map(holder => holder.closed));
     origins.clear();
   }
-  return Object.freeze({ fetch, close, stats });
+  return Object.freeze({ fetch, preconnect, close, stats });
 }
