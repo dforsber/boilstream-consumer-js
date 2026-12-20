@@ -97,7 +97,7 @@ export function createHttp2Fetch(options = {}) {
     const timer = setTimeout(() => session.destroy(failure('connection_timeout')), limits.requestTimeoutMs);
     session.on('connect', () => {
       if (!session.encrypted || session.alpnProtocol !== 'h2') { session.destroy(failure('h2_required')); return; }
-      holder.connected = true; clearTimeout(timer); pump(entry);
+      holder.connected = true; clearTimeout(timer); holder.ready?.(); pump(entry);
     });
     session.on('remoteSettings', settings => { holder.peerLimit = settings.maxConcurrentStreams; pump(entry); });
     session.on('stream', stream => stream.close(constants.NGHTTP2_CANCEL));
@@ -105,8 +105,13 @@ export function createHttp2Fetch(options = {}) {
       if (!holder.draining) counters.goaways++;
       holder.draining = true;
       if (entry.current === holder) entry.current = null;
-      // Already-admitted requests are never replayed. Only unopened queue
-      // entries may take the replacement connection.
+      // Only self-contained requests may move to another transport. Never
+      // transfer a connection-local authority or open a socket for stale work.
+      if (holder.bound) {
+        for (const task of [...entry.queue]) {
+          if (task.bound === holder.bound) task.cancel(failure('connection_retired'));
+        }
+      }
       pump(entry);
     });
     session.on('error', () => {
@@ -121,7 +126,7 @@ export function createHttp2Fetch(options = {}) {
         entry.current = null;
         rejectQueued(entry, failure('connection_closed'));
       }
-      resolveClosed();
+      holder.ready?.(); resolveClosed();
       if (!closed && origins.get(entry.origin) === entry) { pump(entry); idle(entry); }
     });
     return holder;
@@ -136,7 +141,8 @@ export function createHttp2Fetch(options = {}) {
         live: holder.live, originActive: entry.active, originLive: entry.live }, limits);
       if (index < 0) break;
       const task = entry.queue[index]; removeQueued(entry, task);
-      start(entry, holder, task);
+      if (task.bound && task.bound !== holder.bound) task.cancel(failure('connection_retired'));
+      else start(entry, holder, task);
     }
   }
 
@@ -314,7 +320,40 @@ export function createHttp2Fetch(options = {}) {
     idle(entry);
   }
 
-  async function fetch(input, init = {}) {
+  // Stable object identity for exactly one physical connection. The pool
+  // holds no user state. Callers can keep per-principal setup in a WeakMap.
+  function connection(value) {
+    if (closed) throw failure('pool_closed');
+    const origin = trustedOwnerOrigin(value, trusted);
+    if (!origin) throw failure('invalid_endpoint');
+    const entry = entryFor(origin);
+    const holder = entry.current ?? newSession(entry);
+    if (!holder) { idle(entry); throw refuse('connection_limit'); }
+    if (holder.session.closed || holder.session.destroyed || holder.draining) throw failure('connection_retired');
+    if (!holder.bound) {
+      // Compute once, only when a caller authenticates. This public nonce
+      // binds a signed setup proof to direct TLS, never authorizes a request.
+      const ready = holder.connected ? undefined : new Promise(resolve => { holder.ready = resolve; });
+      let nonce;
+      const bound = Object.freeze({
+        origin,
+        async setupNonce() {
+          if (ready) await ready;
+          if (closed || entry.current !== holder || holder.draining || holder.session.closed ||
+              holder.session.destroyed || !holder.connected) throw failure('connection_retired');
+          if (holder.session.socket.getProtocol() !== 'TLSv1.3') throw failure('tls13_required');
+          return nonce ??= holder.session.socket.exportKeyingMaterial(
+            32, 'EXPORTER-BoilStream-H2-Setup-v1', Buffer.alloc(0)).toString('base64url');
+        },
+        fetch: (input, init) => request(input, init, bound),
+      });
+      holder.bound = bound;
+      idle(entry);
+    }
+    return holder.bound;
+  }
+
+  async function request(input, init = {}, bound) {
     if (closed) throw failure('pool_closed');
     if (!init || typeof init !== 'object' || Array.isArray(init)) throw failure('unsupported_request');
     if (init.method !== undefined && typeof init.method !== 'string') throw failure('unsupported_method');
@@ -351,15 +390,17 @@ export function createHttp2Fetch(options = {}) {
     if (headers.has('x-boilstream-quiet')) throw failure('invalid_headers');
     if (init[QUIET_H2] && method === 'GET' && url.pathname === '/stream/v3' &&
         headers.get('accept') === BINARY_CONTENT_TYPE) headers.set('x-boilstream-quiet', '1');
-    const outgoing = { ':method': method, ':path': url.pathname + url.search, [sensitiveHeaders]: [':path', 'authorization'] };
+    const outgoing = { ':method': method, ':path': url.pathname + url.search, [sensitiveHeaders]: [':path', 'authorization', 'dpop'] };
     let headerBytes = outgoing[':path'].length;
     for (const [key, value] of headers) { if (key.startsWith(':')) throw failure('invalid_headers'); outgoing[key] = value; headerBytes += key.length + value.length; }
     if (headerBytes > 16384) throw failure('header_limit');
     if (pendingCount() >= limits.maxPending || pendingBytes + bytes > limits.maxPendingBytes) throw refuse('queue_full');
-    const entry = entryFor(url.origin);
+    const entry = bound ? origins.get(url.origin) : entryFor(url.origin);
+    if (bound && (entry?.current?.bound !== bound || entry.current.draining ||
+        entry.current.session.closed || entry.current.session.destroyed)) throw failure('connection_retired');
     clearTimeout(entry.idle);
     return new Promise((resolve, reject) => {
-      const task = { headers: outgoing, body, bytes, signal, resolve, reject,
+      const task = { headers: outgoing, body, bytes, signal, resolve, reject, bound,
         longLived: method === 'GET' && (url.pathname === '/stream/v3' || (url.pathname !== '/stream/snapshot' && headers.get('accept') === 'text/event-stream')) };
       if (requestTiming.hasSubscribers && method === 'POST') {
         task.timing = { id: ++nextTimingId, started: performance.now() };
@@ -388,5 +429,5 @@ export function createHttp2Fetch(options = {}) {
     await Promise.all(remaining.map(holder => holder.closed));
     origins.clear();
   }
-  return Object.freeze({ fetch, preconnect, close, stats });
+  return Object.freeze({ fetch: (input, init) => request(input, init), connection, preconnect, close, stats });
 }

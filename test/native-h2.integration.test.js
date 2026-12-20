@@ -276,6 +276,83 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assert.equal(f.connections, 1);
   });
 
+  test('connection-scoped queued writes never migrate on GOAWAY and active streams drain', { timeout: 5000 }, async t => {
+    const f = await fixture(t, { settings: { maxConcurrentStreams: 2 } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert });
+    t.after(() => pool.close());
+    const bound = pool.connection(f.origin);
+    assert.equal(bound, pool.connection(f.origin));
+    const feed = await bound.fetch(f.origin + '/stream/v3', streamOptions);
+    const reader = feed.body.getReader();
+    await reader.read();
+    const held = await bound.fetch(f.origin + '/hold');
+    const body = new ReadableStream({ pull() { assert.fail('upload started'); } }, { highWaterMark: 0 });
+    const queued = assert.rejects(bound.fetch(f.origin + '/write', { method: 'POST', body }), { code: 'connection_retired' });
+    assert.equal(pool.stats().pending, 1);
+    const session = [...f.sessions][0];
+    session.goaway(constants.NGHTTP2_NO_ERROR, f.streams[1].id);
+    await queued;
+    assert.equal(f.connections, 1);
+    assert.equal(pool.stats().pending, 0);
+    f.streams[0].write('data: draining\n\n');
+    assert.match(text((await reader.read()).value), /draining/);
+    const next = pool.connection(f.origin);
+    assert.notEqual(bound, next);
+    await assert.rejects(bound.fetch(f.origin + '/write', { method: 'POST', body: 'old' }), { code: 'connection_retired' });
+    assert.equal(await (await next.fetch(f.origin + '/setup')).text(), '{}');
+    assert.equal(await held.text(), '{}');
+    await reader.cancel();
+    assert.equal(f.connections, 2);
+    assert.deepEqual(f.requests.map(h => h[':path']), ['/stream/v3', '/hold', '/setup']);
+  });
+
+  test('connection identity cannot cross origins or survive idle eviction', { timeout: 5000 }, async t => {
+    const f = await fixture(t), other = await fixture(t);
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin, other.origin], ca: f.cert, idleTimeoutMs: 100 });
+    t.after(() => pool.close());
+    const first = pool.connection(f.origin);
+    await assert.rejects(first.fetch(other.origin + '/write'), { code: 'connection_retired' });
+    assert.equal(other.connections, 0);
+    const replies = await Promise.all(Array.from({ length: 10 }, async () =>
+      (await first.fetch(f.origin + '/write', { method: 'POST', body: 'row' })).text()));
+    assert.deepEqual(replies, Array(10).fill('{}'));
+    assert.equal(f.connections, 1);
+    await waitFor(() => !pool.stats().sessions);
+    await assert.rejects(first.fetch(f.origin + '/write'), { code: 'connection_retired' });
+    assert.notEqual(first, pool.connection(f.origin));
+    await pool.close();
+    assert.throws(() => pool.connection(f.origin), { code: 'pool_closed' });
+    assertTransportDisposed(pool);
+  });
+
+  test('setup nonce matches only the direct TLS 1.3 peer and requires no HTTP probe', { timeout: 5000 }, async t => {
+    const f = await fixture(t);
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert });
+    t.after(() => pool.close());
+    const accepted = once(f.server, 'session');
+    const original = pool.connection(f.origin);
+    const values = await Promise.all(Array.from({ length: 10 }, () => original.setupNonce()));
+    const [session] = await accepted;
+    const expected = session.socket.exportKeyingMaterial(32, 'EXPORTER-BoilStream-H2-Setup-v1', Buffer.alloc(0)).toString('base64url');
+    assert.equal(new Set(values).size, 1);
+    assert.ok(values.every(value => value === expected));
+    assert.equal(f.requests.length, 0);
+    const feed = await original.fetch(f.origin + '/stream/v3', streamOptions);
+    session.goaway(constants.NGHTTP2_NO_ERROR, f.streams[0].id);
+    await waitFor(() => pool.stats().draining === 1);
+    await assert.rejects(original.setupNonce(), { code: 'connection_retired' });
+    assert.notEqual(await pool.connection(f.origin).setupNonce(), expected);
+    await feed.body.cancel();
+  });
+
+  test('TLS 1.2 cannot supply a connection setup nonce', { timeout: 5000 }, async t => {
+    const f = await fixture(t, { maxVersion: 'TLSv1.2' });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert });
+    t.after(() => pool.close());
+    await assert.rejects(pool.connection(f.origin).setupNonce(), { code: 'tls13_required' });
+    assert.equal(f.requests.length, 0);
+  });
+
   test('GOAWAY drains admitted siblings while one replacement accepts new requests', { timeout: 5000 }, async t => {
     const f = await fixture(t);
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert }); t.after(() => pool.close());

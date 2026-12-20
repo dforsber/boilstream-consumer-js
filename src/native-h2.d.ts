@@ -35,12 +35,22 @@ export interface Http2TransportStats {
     stalledReaders: number;
   };
 }
+export interface Http2Connection {
+  readonly origin: string;
+  /** TLS 1.3 connection nonce for a signed BoilStream setup proof only. */
+  setupNonce(): Promise<string>;
+  /** Same request subset as the pool. Will never dispatch on another socket. */
+  readonly fetch: typeof globalThis.fetch;
+}
 export declare function createHttp2Fetch(options: Http2FetchOptions): {
   /** Fetch subset: string/URL, GET/POST/OPTIONS, Headers, AbortSignal, bytes/string/
    * ReadableStream body. Credentials omitted; redirects rejected; no retries. */
   fetch: typeof globalThis.fetch;
   /** Best effort TLS/H2 setup for one configured HTTPS origin. Sends no HTTP request. */
   preconnect(origin: string): void;
+  /** One identity per accepting connection. Re-establish authorization
+   * when identity changes. A retained handle does not prevent idle close. */
+  connection(origin: string): Http2Connection;
   close(): Promise<void>;
   stats(): Http2TransportStats;
 };

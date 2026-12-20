@@ -270,6 +270,15 @@ its replacement. Credentials never select a pool entry. TLS verification stays
 enabled; `ca` selects a private trust store when needed. This native entry has no
 HTTP/1 fallback, redirect following, or automatic request replay.
 
+For authorization tied to a single native connection, obtain
+`pool.connection(origin)` and use its `fetch` for setup and subsequent
+requests. The handle is stable until the accepting connection changes.
+Its `setupNonce()` requires direct TLS 1.3 and supplies the public nonce for
+a signed BoilStream setup proof without sending an HTTP request. The nonce
+confers no rights. Keep authorization per caller. A retired handle refuses
+queued and future work. Authenticate on the replacement before new requests.
+Never automatically retry a write.
+
 A complete early HTTP response remains readable when the server stops an
 unfinished upload with `NO_ERROR`. The upload source is cancelled and released;
 truncated responses and error resets still fail. The transport never retries
