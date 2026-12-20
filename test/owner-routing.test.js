@@ -218,16 +218,13 @@ test('one discovery per attempt, sharing only workspace seed preference', async 
   assert.deepEqual(calls, ['https://seed.example',owner,'https://other.example','https://seed.example']);
 });
 
-test('initial owner cannot expand deployment trust or bypass legacy discovery', () => {
+test('initial owner cannot expand deployment trust', () => {
   for (const initialOwner of [null, 1, '', 'http://owner.example', owner + '/stream/v3',
     owner + ':444', owner + '?', owner + '#', 'https://other.example', 'https://alice@owner.example']) {
     assert.throws(() => new BoilStreamSnapshotConsumer(seed, options({
       ownerRouting: { allowedOrigins: [owner], initialOwner },
     })), { code: 'invalid_owner_routing' });
   }
-  assert.throws(() => new BoilStreamSnapshotConsumer(seed.replace('v3', 'v2'), options({
-    mode: 'legacy', ownerRouting: { allowedOrigins: [owner], initialOwner: owner },
-  })), { code: 'invalid_owner_routing' });
 });
 
 test('one-shot hint falls back to trusted discovery on refusal or loss without changing the cursor', async () => {

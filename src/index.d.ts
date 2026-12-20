@@ -107,24 +107,7 @@ export declare class BoilStreamLiveConsumer {
   run(): Promise<void>;
   close(): void;
 }
-/** Opt-in live measurements on one server clock; absent for historical replay. */
-export interface ServerTimingSample {
-  row_start: number;
-  rows: number;
-  ingress_to_publication_us: number;
-  publication_to_enqueue_us: number;
-  /** Optional nine-part partition; order is documented under live server timing. */
-  pipeline_us?: [number, number, number, number, number, number, number, number, number];
-}
-
-export interface LegacyConsumerOptions extends Omit<SnapshotConsumerOptions, 'mode'> {
-  mode: 'legacy';
-  cursor?: ReplayCursor;
-  serverTiming?: boolean;
-  onBatch(table: Table, cursor: ReplayCursor, context: ArrowBatchContext & {
-    serverTiming?: ServerTimingSample[] }): void | Promise<void>;
-}
-export type SubscriptionOptions = LegacyConsumerOptions | SnapshotConsumerOptions | (LiveConsumerOptions & { mode: 'live' });
+export type SubscriptionOptions = SnapshotConsumerOptions | (LiveConsumerOptions & { mode: 'live' });
 
 export declare class TemporaryCredentialError extends Error { constructor(); }
 export declare class StreamError extends Error {

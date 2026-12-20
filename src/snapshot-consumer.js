@@ -107,7 +107,7 @@ async function finiteJson(response, controller, timeout, limit, code) {
 }
 
 function streamPath(mode) {
-  return mode === 'live' ? '/stream/v3' : mode === 'legacy' ? '/stream/v2' : '/stream/snapshot';
+  return mode === 'live' ? '/stream/v3' : '/stream/snapshot';
 }
 
 /** One reader per subscription. Commit the cursor after application callbacks succeed. */
@@ -137,28 +137,24 @@ export class BoilStreamSnapshotConsumer {
       ioTimeoutMs: 30000, maxEventChars: 24 * 1024 * 1024, ...options,
     };
     const o = this.#options;
-    if (!['snapshot', 'legacy', 'live'].includes(o.mode)) fail('invalid_mode');
-    if (o.mode === 'legacy' && typeof o.onBatch !== 'function') fail('missing_callback');
+    if (!['snapshot', 'live'].includes(o.mode)) fail('invalid_mode');
     if (!['binary', 'sse'].includes(o.format) || !positive(o.maxArrowBytes, 16 * 1024 * 1024) || o.maxArrowBytes < 16) fail('invalid_limits');
     if (o.serverTiming !== undefined && typeof o.serverTiming !== 'boolean') fail('invalid_limits');
     if (o.getResumeCursor !== undefined) fail('invalid_options');
     if (!Number.isSafeInteger(o.maxRetries) || o.maxRetries < 0 || o.maxRetries > 100 ||
         !positive(o.retryMinMs, 60000) || !positive(o.retryMaxMs, 60000) || o.retryMinMs > o.retryMaxMs ||
         !positive(o.ioTimeoutMs, 300000) || !positive(o.maxEventChars, 24 * 1024 * 1024)) fail('invalid_limits');
-    if (o.cursor !== undefined && (o.mode === 'legacy'
-      ? !rawReplayCursorValid(o.cursor) && !privateReplayCursorValid(o.cursor)
-      : o.mode !== 'live' || !liveCursorValid(o.cursor))) fail('invalid_cursor');
+    if (o.cursor !== undefined && (o.mode !== 'live' || !liveCursorValid(o.cursor))) fail('invalid_cursor');
     this.#cursor = o.cursor;
     this.#url = endpoint.href;
     if (bound && o.ownerRouting === undefined) o.ownerRouting = { allowedOrigins: [] };
     if (o.ownerRouting !== undefined) {
       this.#routing = ownerRoutingPolicy(endpoint.href, o.ownerRouting);
       if (!this.#routing) fail('invalid_owner_routing');
-      if (o.mode === 'legacy') this.#routing.discoveryUrl = endpoint.origin + '/stream/v2/owner';
       const hint = o.ownerRouting.initialOwner;
       if (hint !== undefined) {
         this.#routing.initialOwner = trustedOwnerOrigin(hint, this.#routing.trustedOrigins);
-        if (!this.#routing.initialOwner || o.mode === 'legacy') fail('invalid_owner_routing');
+        if (!this.#routing.initialOwner) fail('invalid_owner_routing');
       }
       const seeds = o.ownerRouting.seeds;
       if (seeds !== undefined && !(seeds instanceof DiscoverySeeds)) fail('invalid_owner_routing');
@@ -346,7 +342,6 @@ export class BoilStreamSnapshotConsumer {
     const signal = controller.signal;
     const o = this.#options;
     const liveMode = o.mode === 'live';
-    const legacy = o.mode === 'legacy';
     let retryDelay = 0;
     try {
       const proof = await credential(o, controller, unauthorized);
@@ -385,13 +380,12 @@ export class BoilStreamSnapshotConsumer {
       if (response.status === 401) this.#reauthenticateStream = true;
       else if (response.status === 200 || response.status === 421) this.#reauthenticateStream = false;
       this.#checkResponse(response);
-      if (response.headers.get(binary ? BINARY_VERSION_HEADER : 'x-boilstream-sse-version') !== (liveMode ? '3' : legacy && !binary ? '2' : '1') ||
+      if (response.headers.get(binary ? BINARY_VERSION_HEADER : 'x-boilstream-sse-version') !== (liveMode ? '3' : '1') ||
           response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== (binary ? BINARY_CONTENT_TYPE : 'text/event-stream') || !response.body) fail('protocol_mismatch');
       const historyIdentity = response.headers.get('x-boilstream-live-identity') ?? undefined;
       if (historyIdentity !== undefined && !liveReadyValid(historyIdentity)) fail('invalid_cursor');
       const privateHistory = !liveMode && historyIdentity?.startsWith('g1i.') === true;
       const cursorValid = liveMode ? liveCursorValid : privateHistory ? privateReplayCursorValid : rawReplayCursorValid;
-      if (legacy && this.#cursor !== undefined && !cursorValid(this.#cursor)) fail('invalid_cursor');
       const negotiated = liveMode && this.#handover && response.headers.get('x-boilstream-handover') === '1';
       if (liveMode) this.#admittedOwner = ownerOrigin;
       reader = response.body.getReader();
@@ -487,36 +481,22 @@ export class BoilStreamSnapshotConsumer {
               continue;
             }
             if (kind === 'timing') {
-              if ((!liveMode && !legacy) || privateLive || privateHistory || !o.serverTiming || stage !== 'live' || timing || id !== undefined || data.length > 24 * 1024) fail('invalid_timing');
+              if (!liveMode || privateLive || !o.serverTiming || stage !== 'live' || timing || id !== undefined || data.length > 24 * 1024) fail('invalid_timing');
               try { timing = JSON.parse(data); } catch { fail('invalid_timing'); }
-              if (timing?.version !== (liveMode ? 2 : 1) || !cursorValid(timing.cursor) || !Array.isArray(timing.samples) ||
+              if (timing?.version !== 2 || !cursorValid(timing.cursor) || !Array.isArray(timing.samples) ||
                   timing.samples.length === 0 || timing.samples.length > 64) fail('invalid_timing');
               let end = 0;
               for (const sample of timing.samples) {
-                if (!sample || !['row_start', 'rows', ...(liveMode ? ['ingress_to_live_enqueue_us'] : ['ingress_to_publication_us', 'publication_to_enqueue_us'])]
+                if (!sample || !['row_start', 'rows', 'ingress_to_live_enqueue_us']
                     .every(key => Number.isSafeInteger(sample[key]) && sample[key] >= 0) ||
                     sample.rows === 0 || sample.row_start < end ||
-                    !Number.isSafeInteger(sample.row_start + sample.rows) ||
-                    !(liveMode || Number.isSafeInteger(sample.ingress_to_publication_us + sample.publication_to_enqueue_us))) fail('invalid_timing');
+                    !Number.isSafeInteger(sample.row_start + sample.rows)) fail('invalid_timing');
                 const phases = sample.pipeline_us;
-                if (liveMode && phases === undefined) fail('invalid_timing');
-                if (phases !== undefined) {
-                  if (!Array.isArray(phases) || phases.length !== (liveMode ? 4 : 9) ||
-                      !phases.every(value => Number.isSafeInteger(value) && value >= 0)) fail('invalid_timing');
-                  if (liveMode) {
-                    const sum = phases.reduce((total, value) => total + value, 0);
-                    if (!Number.isSafeInteger(sum) || sum > sample.ingress_to_live_enqueue_us || sample.ingress_to_live_enqueue_us - sum > 3) fail('invalid_timing');
-                    end = sample.row_start + sample.rows;
-                    continue;
-                  }
-                  let before = 0;
-                  for (let i = 0; i < 7; i++) before += phases[i];
-                  const after = phases[7] + phases[8];
-                  const firstGap = sample.ingress_to_publication_us - before;
-                  const lastGap = sample.publication_to_enqueue_us - after;
-                  if (!Number.isSafeInteger(before) || !Number.isSafeInteger(after) ||
-                      firstGap < 0 || firstGap > 6 || lastGap < 0 || lastGap > 1) fail('invalid_timing');
-                }
+                if (!Array.isArray(phases) || phases.length !== 4 ||
+                    !phases.every(value => Number.isSafeInteger(value) && value >= 0)) fail('invalid_timing');
+                const sum = phases.reduce((total, value) => total + value, 0);
+                if (!Number.isSafeInteger(sum) || sum > sample.ingress_to_live_enqueue_us ||
+                    sample.ingress_to_live_enqueue_us - sum > 3) fail('invalid_timing');
                 end = sample.row_start + sample.rows;
               }
               continue;
@@ -525,22 +505,14 @@ export class BoilStreamSnapshotConsumer {
             if (kind === 'snapshot-complete') {
               if (liveMode || stage !== 'snapshot' || !cursorValid(id) || data !== '{}') fail('invalid_snapshot');
               // Free the finite H2 slot before the callback can await coverage.
-              // Legacy responses continue delivering batches on this reader.
-              if (!legacy) {
-                void reader.cancel().catch(() => {});
-                if (this.#controller.signal.aborted) return;
-                if (privateHistory && this.#routing) this.#coverageCut = id;
-              }
+              void reader.cancel().catch(() => {});
+              if (this.#controller.signal.aborted) return;
+              if (privateHistory && this.#routing) this.#coverageCut = id;
               try {
                 await this.#callback('onSnapshotComplete', id, { signal: this.#controller.signal, liveIdentity: historyIdentity, governed: privateHistory });
               } finally { this.#coverageCut = undefined; }
               this.#cursor = id;
               this.#provisional = false;
-              if (legacy) {
-                this.#progress++;
-                stage = 'live';
-                continue;
-              }
               completed = true;
               return; // A finite snapshot never upgrades to a tail.
             }
@@ -550,7 +522,7 @@ export class BoilStreamSnapshotConsumer {
               if (id !== (liveMode ? undefined : this.#cursor)) fail('invalid_cursor');
             } else if (kind === 'snapshot') {
               if (stage !== 'snapshot' || id !== undefined) fail('invalid_snapshot');
-            } else if (stage !== 'live' || !cursorValid(id) || (id === this.#cursor && (legacy || deliveredHere || privateLive)) ||
+            } else if (stage !== 'live' || !cursorValid(id) || (id === this.#cursor && (deliveredHere || privateLive)) ||
                 (liveMode && (privateLive ? !privateLiveCursorValid(id) : id.slice(0, 70) !== liveIdentity || id[70] === '3'))) fail('invalid_batch');
             let table;
             try { table = (binary ? decodeBinaryArrowIPC : decodeArrowIPC)(data, o.arrowOptions); } catch { fail('invalid_arrow'); }
@@ -559,7 +531,7 @@ export class BoilStreamSnapshotConsumer {
               schemaSignature = JSON.stringify(table.schema.fields);
               this.#schema = table.schema;
               await this.#callback('onSchema', table.schema, this.#cursor);
-              stage = liveMode || this.#cursor !== undefined ? 'live' : 'snapshot';
+              stage = liveMode ? 'live' : 'snapshot';
             } else {
               if (JSON.stringify(table.schema.fields) !== schemaSignature) fail('schema_mismatch');
               if (kind === 'snapshot') await this.#callback('onSnapshot', table, { signal: this.#controller.signal, arrowIPC: binary ? data : undefined });

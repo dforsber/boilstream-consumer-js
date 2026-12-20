@@ -266,17 +266,15 @@ test('handover keeps a committed marker on same-owner reconnect only', async () 
   }
 });
 
-test('one API identity across imports and explicit legacy tail only', async () => {
+test('one API identity across imports, with obsolete modes rejected before dialing', async () => {
   const root = await import('boilstream-consumer'), alias = await import('boilstream-consumer/live');
   assert.equal(root, alias);
-  const wire = bytes(['schema',schema],['snapshot-complete',null,'r1.base'],['batch',data,'r1.next']);
-  const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/v2',options({
-    mode:'legacy', fetch: async () => response(wire,4096,'1'),
-    onSnapshotStart(){},onSnapshot(){},onSnapshotComplete(){},onSnapshotDiscard(){},
-    onBatch(){client.close();},
-  }));
-  await client.run();
-  assert.equal(client.cursor,'r1.next');
+  for (const [path, code] of [['v2','invalid_endpoint'], ['snapshot','invalid_mode']]) {
+    assert.throws(() => new BoilStreamSnapshotConsumer('https://owner.invalid/stream/' + path, options({
+      mode:'legacy', fetch: () => assert.fail('unexpected request'),
+      onSnapshotStart(){},onSnapshot(){},onSnapshotComplete(){},onSnapshotDiscard(){},
+    })), {code});
+  }
 });
 
 test('only unexpected loss of an admitted snapshot signals transport loss', async () => {

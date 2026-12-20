@@ -7,11 +7,10 @@ Use `BoilStreamSnapshotConsumer` for a separate, finite read on `/stream/snapsho
 Both decode Arrow with Flechette. A live subscription starts at admission and
 does not replay the disconnected interval.
 
-## Recovery and compatibility in 0.2.5
+## Recovery
 
-The root and live exports share the same classes. The local V2 demo can opt
-into legacy mode explicitly. Normal subscriptions keep V3 live and finite
-snapshots independent. Only unexpected termination of an admitted reader
+The root and live exports share the same classes. V3 live delivery and
+finite snapshots have independent endpoints and lifetimes. Only unexpected termination of an admitted reader
 calls `onTransportLost`. Normal completion and close are silent.
 
 Throw `TemporaryCredentialError` only for transient vending failures. Other
