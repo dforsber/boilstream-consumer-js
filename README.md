@@ -279,6 +279,14 @@ confers no rights. Keep authorization per caller. A retired handle refuses
 queued and future work. Authenticate on the replacement before new requests.
 Never automatically retry a write.
 
+An admitted V3 reader can supply `getBinding({ signal, unauthorized })`.
+Return `{ connection, session, topic }` for that caller on each dial. Use
+the exact connection where the server admitted the session. The consumer
+checks its origin against the endpoint and any configured allowed origins.
+It sends only the session and topic selectors on that socket. This option
+excludes bearer credentials, discovery and handover. A reconnect obtains
+a new binding before opening the stream.
+
 A complete early HTTP response remains readable when the server stops an
 unfinished upload with `NO_ERROR`. The upload source is cancelled and released;
 truncated responses and error resets still fail. The transport never retries

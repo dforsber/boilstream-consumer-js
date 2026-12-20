@@ -325,6 +325,65 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     assertTransportDisposed(pool);
   });
 
+  test('V3 uses only the bound connection and exact stream selectors across concurrent readers', { timeout: 5000 }, async t => {
+    const { BoilStreamLiveConsumer } = await import('boilstream-consumer');
+    const f = await fixture(t, { handle(stream) {
+      stream.respond({ ':status': 200, ...liveHeaders });
+      stream.write(binaryEvent('live-ready', null, ready));
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert });
+    t.after(() => pool.close());
+    const connection = pool.connection(f.origin);
+    const options = { ownerRouting: { allowedOrigins: [f.origin] }, maxRetries: 0,
+      onLiveStart() {}, onBatch() {}, onRefreshRequired() {} };
+    const url = 'https://seed.invalid/stream/v3';
+    const scopes = [1, 2, 3].map(topic => ({ session: '6829cb36-4159-5534-a083-05fad36466a' + topic, topic, connection }));
+    const starts = scopes.map(() => Promise.withResolvers());
+    const clients = scopes.map((scope, i) => new BoilStreamLiveConsumer(url, {
+      ...options, getBinding: async () => scope, onLiveStart({ownerOrigin}) { starts[i].resolve(ownerOrigin); },
+    }));
+    const running = clients.map(c => c.run());
+    assert.deepEqual(await Promise.all(starts.map(s => s.promise)), scopes.map(() => f.origin));
+    clients.forEach(c => c.close());
+    await Promise.all(running);
+    assert.equal(f.connections, 1);
+    assert.deepEqual(f.requests.map(h => [h[':path'], h.authorization, h['x-boilstream-session'], h['x-boilstream-topic']]).sort(),
+      scopes.map(s => ['/stream/v3', undefined, s.session, String(s.topic)]));
+    for (const bad of [{session:'wrong'}, {topic:0}, {topic:2**32}, {connection:{...connection, origin:'https://other.invalid'}}]) {
+      const client = new BoilStreamLiveConsumer(url, { ...options, getBinding: () => ({ ...scopes[0], ...bad }) });
+      await assert.rejects(client.run(), { code:'invalid_credential' });
+    }
+    assert.throws(() => new BoilStreamLiveConsumer(url, { ...options, getBinding: () => scopes[0], getToken: () => token }));
+    assert.equal(f.requests.length, scopes.length);
+  });
+
+  test('a misdirected bound V3 read rebinds on the new owner without bearer discovery', { timeout: 5000 }, async t => {
+    const { BoilStreamLiveConsumer } = await import('boilstream-consumer');
+    const old = await fixture(t, { handle(stream) {
+      stream.respond({ ':status': 421 }); stream.end();
+    } });
+    const owner = await fixture(t, { handle(stream) {
+      stream.respond({ ':status': 200, ...liveHeaders });
+      stream.write(binaryEvent('live-ready', null, ready));
+    } });
+    const allowedOrigins = [old.origin, owner.origin];
+    const pool = createHttp2Fetch({ allowedOrigins, ca: owner.cert });
+    t.after(() => pool.close());
+    let calls = 0, admitted;
+    const client = new BoilStreamLiveConsumer(old.origin + '/stream/v3', {
+      ownerRouting: { allowedOrigins }, retryMinMs: 1, retryMaxMs: 1, maxRetries: 1,
+      getBinding: () => ({ session:'6829cb36-4159-5534-a083-05fad36466a1', topic:1,
+        connection: pool.connection(allowedOrigins[calls++]) }),
+      onLiveStart({ownerOrigin}) { admitted = ownerOrigin; client.close(); },
+      onBatch() {}, onRefreshRequired() {},
+    });
+    await client.run();
+    assert.equal(admitted, owner.origin);
+    for (const server of [old, owner]) {
+      assert.deepEqual(server.requests.map(h => [h[':path'], h.authorization]), [['/stream/v3', undefined]]);
+    }
+  });
+
   test('setup nonce matches only the direct TLS 1.3 peer and requires no HTTP probe', { timeout: 5000 }, async t => {
     const f = await fixture(t);
     const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert });

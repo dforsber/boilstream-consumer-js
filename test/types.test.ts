@@ -90,3 +90,11 @@ async function concurrentReads(pool: ReturnType<typeof createHttp2Fetch>, urls: 
   return result;
 }
 void concurrentReads;
+
+const boundLive = {
+  onLiveStart() {}, onBatch() {}, onRefreshRequired() {},
+  getBinding: () => ({ connection: nativeTransport.connection(trustedOrigins[0]), session: 'session', topic: 1 }),
+};
+new BoilStreamLiveConsumer('https://owner.example/stream/v3', boundLive);
+// @ts-expect-error Bound subscriptions cannot accept a bearer token.
+new BoilStreamLiveConsumer('https://owner.example/stream/v3', { ...boundLive, getToken: () => 'token' });

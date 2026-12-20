@@ -60,14 +60,22 @@ function io(operation, controller, milliseconds, discard) {
   });
 }
 async function credential(options, controller, unauthorized) {
+  const provide = options.getBinding ?? options.getToken;
   const token = await io(async () => {
-    try { return await options.getToken({ signal: controller.signal, unauthorized }); }
+    try { return await provide.call(options, { signal: controller.signal, unauthorized }); }
     catch (error) {
       if (error instanceof TemporaryCredentialError) throw error;
       return null;
     }
   }, controller, options.ioTimeoutMs);
   if (token === null) fail('authentication_failed');
+  if (options.getBinding) {
+    const { connection, session, topic } = token ?? {};
+    if (typeof connection?.fetch !== 'function' || typeof session !== 'string' ||
+        !/^[a-f0-9]{8}-[a-f0-9]{4}-5[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(session) ||
+        !positive(topic, 0xffffffff)) fail('invalid_credential');
+    return { connection, session, topic };
+  }
   if (typeof token !== 'string' || !/^(?:[A-Fa-f0-9]{64}|[A-Fa-f0-9]{128})$/.test(token)) fail('invalid_credential');
   return token;
 }
@@ -117,7 +125,10 @@ export class BoilStreamSnapshotConsumer {
         endpoint.pathname !== (streamPath(options?.mode)) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
       fail('invalid_endpoint');
     }
-    for (const name of ['getToken', 'onRefreshRequired', ...(options?.mode === 'live' ? ['onLiveStart','onBatch'] : ['onSnapshotStart', 'onSnapshot', 'onSnapshotComplete', 'onSnapshotDiscard'])]) {
+    const bound = options?.getBinding !== undefined;
+    if (bound && (options.mode !== 'live' || options.getToken !== undefined ||
+        ['initialOwner', 'seeds', 'handover'].some(k => options.ownerRouting?.[k] !== undefined))) fail('invalid_options');
+    for (const name of [bound ? 'getBinding' : 'getToken', 'onRefreshRequired', ...(options?.mode === 'live' ? ['onLiveStart','onBatch'] : ['onSnapshotStart', 'onSnapshot', 'onSnapshotComplete', 'onSnapshotDiscard'])]) {
       if (typeof options?.[name] !== 'function') fail('missing_callback');
     }
     this.#options = {
@@ -139,6 +150,7 @@ export class BoilStreamSnapshotConsumer {
       : o.mode !== 'live' || !liveCursorValid(o.cursor))) fail('invalid_cursor');
     this.#cursor = o.cursor;
     this.#url = endpoint.href;
+    if (bound && o.ownerRouting === undefined) o.ownerRouting = { allowedOrigins: [] };
     if (o.ownerRouting !== undefined) {
       this.#routing = ownerRoutingPolicy(endpoint.href, o.ownerRouting);
       if (!this.#routing) fail('invalid_owner_routing');
@@ -229,6 +241,7 @@ export class BoilStreamSnapshotConsumer {
   /** Authenticated opaque coverage; call before committing a governed snapshot.
    * Does not change the stream cursor or decode private physical coordinates. */
   async compareCoverage(history, live) {
+    if (this.#options.getBinding) fail('invalid_options');
     if (!privateReplayCursorValid(history) || !Array.isArray(live) || live.length > 2048) fail('invalid_coverage');
     for (const marker of live) if (!privateLiveCursorValid(marker)) fail('invalid_coverage');
     if (this.#comparing) fail('coverage_in_progress');
@@ -336,26 +349,36 @@ export class BoilStreamSnapshotConsumer {
     const legacy = o.mode === 'legacy';
     let retryDelay = 0;
     try {
-      const token = await credential(o, controller, unauthorized);
-      // A 401 refresh retries that same authority; it never probes another owner.
-      if (this.#routing && !this.#reauthenticateStream) {
-        // One authenticated attempt only. Reconnects and misdirection go
-        // through discovery, even if the caller supplied a stale hint.
-        const hint = this.#routing.initialOwner;
-        this.#routing.initialOwner = undefined;
-        this.#url = hint ? hint + streamPath(o.mode) : await this.#discover(token, controller);
+      const proof = await credential(o, controller, unauthorized);
+      const binary = o.format === 'binary';
+      const headers = { Accept: binary ? BINARY_CONTENT_TYPE : 'text/event-stream' };
+      let fetch = this.#fetch;
+      if (o.getBinding) {
+        const owner = trustedOwnerOrigin(proof.connection.origin, this.#routing.trustedOrigins);
+        if (!owner) fail('invalid_credential');
+        this.#url = owner + streamPath(o.mode);
+        fetch = proof.connection.fetch;
+        headers['x-boilstream-session'] = proof.session;
+        headers['x-boilstream-topic'] = String(proof.topic);
+      } else {
+        headers.Authorization = `Bearer ${proof}`;
+        // Retry a 401 on the same authority. Reconnects and misdirection
+        // require fresh discovery even if the first attempt used a hint.
+        if (this.#routing && !this.#reauthenticateStream) {
+          const hint = this.#routing.initialOwner;
+          this.#routing.initialOwner = undefined;
+          this.#url = hint ? hint + streamPath(o.mode) : await this.#discover(proof, controller);
+        }
       }
       const ownerOrigin = new URL(this.#url).origin;
       if (this.#handover && this.#admittedOwner && this.#admittedOwner !== ownerOrigin) {
         this.#cursor = undefined;
         this.#schema = null;
       }
-      const binary = o.format === 'binary';
-      const headers = { Accept: binary ? BINARY_CONTENT_TYPE : 'text/event-stream', Authorization: `Bearer ${token}` };
       if (this.#cursor !== undefined) headers['Last-Event-ID'] = this.#cursor;
       if (liveMode && this.#handover) headers['X-BoilStream-Handover'] = '1';
       if (o.serverTiming) headers['X-BoilStream-Timing'] = '1';
-      response = await io(() => this.#fetch(this.#url, {
+      response = await io(() => fetch(this.#url, {
         [QUIET_H2]: liveMode && binary,
         method: 'GET', headers, signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
       }), controller, o.ioTimeoutMs, discardResponse);
@@ -425,7 +448,7 @@ export class BoilStreamSnapshotConsumer {
                   (stage !== 'live' && stage !== 'schema')) fail('invalid_control');
               const notice = decodeHandover(data);
               if (!notice) fail('invalid_control');
-              this.#handover.observe(notice, ownerOrigin, this.#routing.trustedOrigins, token, signal);
+              this.#handover.observe(notice, ownerOrigin, this.#routing.trustedOrigins, proof, signal);
               if (notice.action === 'switch') {
                 this.#cursor = undefined;
                 this.#schema = null;

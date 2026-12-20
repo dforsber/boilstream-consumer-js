@@ -63,7 +63,22 @@ export interface LiveServerTimingSample {
   /** ingress->router, preparation, preparation->fanout, fanout->HTTP event enqueue. */
   pipeline_us: [number, number, number, number];
 }
-export interface LiveConsumerOptions extends Omit<SnapshotConsumerOptions,
+export type LiveConsumerOptions = LiveCallbacks & (
+  | (Pick<SnapshotConsumerOptions, 'getToken' | 'ownerRouting'> & { getBinding?: never })
+  | {
+      /** V3 only. Resolve the current approved connection again on each dial.
+       * The session selector is valid only on that physical connection. */
+      getBinding(context: { signal: AbortSignal; unauthorized: boolean }): LiveBinding | Promise<LiveBinding>;
+      getToken?: never;
+      ownerRouting?: { allowedOrigins: readonly string[] };
+    }
+);
+export interface LiveBinding {
+  connection: import('./native-h2.js').Http2Connection;
+  session: string;
+  topic: number;
+}
+interface LiveCallbacks extends Omit<SnapshotConsumerOptions, 'getToken' | 'ownerRouting' |
   'mode' | 'onSnapshotStart' | 'onSnapshot' | 'onSnapshotComplete' | 'onSnapshotDiscard'> {
   mode?: 'live';
   cursor?: LiveCursor;

@@ -87,7 +87,7 @@ export class BoilStreamSubscriptions {
       // The factory can synchronously log out or change membership.
       if (!isCurrent()) { entry.settled = true; this.#retiring.delete(entry); return; }
       const guarded = { ...options };
-      for (const name of ['getToken', 'onSnapshotStart', 'onSnapshot', 'onSnapshotComplete',
+      for (const name of ['getToken', 'getBinding', 'onSnapshotStart', 'onSnapshot', 'onSnapshotComplete',
         'onSnapshotDiscard', 'onTransportLost', 'onLiveStart', 'onBatch', 'onRefreshRequired', 'onSchema']) {
         if (typeof options[name] === 'function') guarded[name] = (...args) => {
           if (!isCurrent()) return undefined;
