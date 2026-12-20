@@ -98,3 +98,5 @@ const boundLive = {
 new BoilStreamLiveConsumer('https://owner.example/stream/v3', boundLive);
 // @ts-expect-error Bound subscriptions cannot accept a bearer token.
 new BoilStreamLiveConsumer('https://owner.example/stream/v3', { ...boundLive, getToken: () => 'token' });
+// @ts-expect-error A bound reader uses its own exact owner, never a discovery hint.
+new BoilStreamLiveConsumer('https://owner.example/stream/v3', { ...boundLive, ownerRouting: { allowedOrigins: trustedOrigins, initialOwner: trustedOrigins[0] } });

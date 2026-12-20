@@ -70,7 +70,7 @@ export type LiveConsumerOptions = LiveCallbacks & (
        * The session selector is valid only on that physical connection. */
       getBinding(context: { signal: AbortSignal; unauthorized: boolean }): LiveBinding | Promise<LiveBinding>;
       getToken?: never;
-      ownerRouting?: { allowedOrigins: readonly string[] };
+      ownerRouting?: { allowedOrigins: readonly string[]; initialOwner?: never; seeds?: never; handover?: never };
     }
 );
 export interface LiveBinding {
