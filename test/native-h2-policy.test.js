@@ -20,10 +20,15 @@ test('SETTINGS reductions cannot over-admit; draining sessions still count again
   assert.equal(canOpenStream(state({ originLive: 3, originActive: 3 }), true, limits), false);
 });
 test('finite requests bypass a blocked subscription without starving the oldest eligible subscription', () => {
-  const queue = [{ longLived: true }, { longLived: false }, { longLived: true }];
-  assert.equal(nextRequest(queue, state({ live: 3, active: 3, originLive: 3, originActive: 3 }), limits), 1);
-  assert.equal(nextRequest(queue, state(), limits), 0);
-  assert.equal(nextRequest(queue.slice(1), state(), limits), 0);
-  assert.equal(nextRequest([queue[0], queue[2]], state(), limits), 0);
-  assert.equal(nextRequest(queue, state({ active: 4 }), limits), -1);
+  const reader = { longLived: true }, write = { longLived: false };
+  const entry = { queue: new Set([reader, write]), finite: new Set([write]) };
+  const reserve = state({ live: 3, active: 3, originLive: 3, originActive: 3 });
+  const arriving = { longLived: false };
+  assert.equal(nextRequest(entry, reserve, limits, arriving), write);
+  assert.equal(nextRequest(entry, state(), limits, arriving), reader);
+  assert.equal(nextRequest(entry, state({ active: 4 }), limits, arriving), undefined);
+  entry.queue.delete(write); entry.finite.delete(write);
+  assert.equal(nextRequest(entry, reserve, limits, arriving), arriving);
+  assert.equal(nextRequest(entry, reserve, limits, reader), undefined);
+  assert.equal(nextRequest(entry, state(), limits, arriving), reader);
 });

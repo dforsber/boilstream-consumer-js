@@ -223,7 +223,7 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
 
   test('SETTINGS zero and one reserve finite capacity; cancelling a queued subscription sends no request', { timeout: 5000 }, async t => {
     const f = await fixture(t, { settings: { maxConcurrentStreams: 0 } });
-    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, requestTimeoutMs: 2000 }); t.after(() => pool.close());
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, maxPending: 1, requestTimeoutMs: 2000 }); t.after(() => pool.close());
     const connected = once(f.server, 'session');
     const pending = pool.fetch(`${f.origin}/stream/owner`);
     assert.equal(pool.stats().connecting, 1);
@@ -231,13 +231,78 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
     await settings(session, { maxConcurrentStreams: 0 });
     assert.equal(f.requests.length, 0); assert.equal(pool.stats().pending, 1);
     await settings(session, { maxConcurrentStreams: 1 });
-    assert.equal(await (await pending).text(), '{}');
+    const held = await pending;
     const controller = new AbortController();
     const refused = assert.rejects(pool.fetch(`${f.origin}/stream/v3`, { ...streamOptions, signal: controller.signal }), { name: 'AbortError' });
+    // The unread response still owns the peer's only stream. Only after
+    // both body consumption and transport close can the reserve be used.
+    await assert.rejects(pool.fetch(f.origin + '/stream/owner'), { code: 'queue_full' });
+    assert.equal(await held.text(), '{}');
+    await waitFor(() => pool.stats().active === 0);
+    assert.equal(pool.stats().pending, 1);
     assert.equal(await (await pool.fetch(`${f.origin}/stream/owner`)).text(), '{}');
     controller.abort(); await refused;
     assert.equal(f.requests.length, 2);
     assert.equal(f.connections, 1);
+  });
+
+  test('a full pending budget on one owner leaves ten admitted writes and live reads on another independent', { timeout: 5000 }, async t => {
+    const blocked = await fixture(t, { settings: { maxConcurrentStreams: 0 } });
+    const arrivals = new Map();
+    let live;
+    const owner = await fixture(t, { settings: { maxConcurrentStreams: 11 }, handle(stream, headers) {
+      if (headers[':path'] === '/stream/v3') {
+        live = stream;
+        stream.respond({ ':status': 200 });
+        stream.write('ready');
+        return;
+      }
+      assert.equal(headers[':path'], '/h2/ingest');
+      const chunks = [];
+      stream.on('data', chunk => chunks.push(chunk));
+      stream.on('end', () => {
+        const id = Buffer.concat(chunks).toString();
+        assert.ok(!arrivals.has(id));
+        arrivals.set(id, stream);
+        if (arrivals.size < 10) return;
+        for (const [key, request] of arrivals) if (key !== '0') request.end(key);
+        live.write('progress');
+      });
+    } });
+    const pool = createHttp2Fetch({ allowedOrigins: [blocked.origin, owner.origin], ca: owner.cert,
+      maxStreams: 11, maxPending: 1, maxPendingBytes: 1 });
+    t.after(() => pool.close());
+    const writer = pool.connection(owner.origin);
+    const reader = (await writer.fetch(owner.origin + '/stream/v3', streamOptions)).body.getReader();
+    assert.equal(text((await reader.read()).value), 'ready');
+    const connected = once(blocked.server, 'session');
+    const abort = new AbortController();
+    const waiting = assert.rejects(pool.fetch(blocked.origin + '/h2/ingest',
+      { method: 'POST', body: 'x', signal: abort.signal }), { name: 'AbortError' });
+    try {
+      const [session] = await connected;
+      await settings(session, { maxConcurrentStreams: 0 });
+      assert.equal(pool.stats().pending, 1);
+      await assert.rejects(pool.fetch(blocked.origin + '/stream/v3'), { code: 'queue_full' });
+      await assert.rejects(writer.fetch(owner.origin + '/h2/ingest', { method: 'POST', body: 'xx' }), { code: 'queue_full' });
+      const sends = Array.from({ length: 10 }, (_, i) =>
+        writer.fetch(owner.origin + '/h2/ingest', { method: 'POST', body: String(i) }).then(r => r.text()));
+      const first = sends[0].then(value => ({ value }), error => ({ error }));
+      assert.deepEqual(await Promise.all(sends.slice(1)), Array.from('123456789'));
+      assert.equal(text((await reader.read()).value), 'progress');
+      assert.equal(pool.stats().pending, 1);
+      arrivals.get('0').end('0');
+      assert.deepEqual(await first, { value: '0' });
+      assert.equal(owner.requests.length, 11);
+      assert.equal(blocked.requests.length, 0);
+      assert.equal(owner.connections, 1);
+      assert.equal(blocked.connections, 1);
+    } finally {
+      abort.abort(); await waiting;
+      await reader.cancel();
+      await pool.close();
+    }
+    assertTransportDisposed(pool);
   });
 
   test('an earlier live request survives a refill burst while the finite reserve advances', { timeout: 5000 }, async t => {
@@ -1050,6 +1115,32 @@ if (!process.env.SSE_TEST_UNTRUSTED) {
 }
 
 if (!process.env.SSE_TEST_UNTRUSTED) {
+  test('request timing observers cannot spend an H2 stream credit twice', { timeout: 5000 }, async t => {
+    const f = await fixture(t, { settings: { maxConcurrentStreams: 2 } });
+    const pool = createHttp2Fetch({ allowedOrigins: [f.origin], ca: f.cert, maxPending: 1 });
+    t.after(() => pool.close());
+    const live = await pool.fetch(f.origin + '/stream/v3', streamOptions);
+    const timing = channel('boilstream.http2.request');
+    let sibling;
+    const capture = ({ phase }) => {
+      if (phase !== 'queued') return;
+      timing.unsubscribe(capture);
+      sibling = pool.fetch(f.origin + '/second', { method: 'POST', body: '2' });
+    };
+    timing.subscribe(capture); t.after(() => timing.unsubscribe(capture));
+    const held = await pool.fetch(f.origin + '/first', { method: 'POST', body: '1' });
+    assert.ok(sibling);
+    assert.equal(pool.stats().active, 2);
+    assert.equal(pool.stats().pending, 1);
+    assert.equal(await held.text(), '{}');
+    assert.equal(await (await sibling).text(), '{}');
+    assert.deepEqual(f.requests.map(h => h[':path']), ['/stream/v3', '/first', '/second']);
+    assert.equal(f.connections, 1);
+    await live.body.cancel();
+    await pool.close();
+    assertTransportDisposed(pool);
+  });
+
   test('request timing attributes queued transport waits without credentials', { timeout: 5000 }, async t => {
     const events = [], timing = channel('boilstream.http2.request');
     const capture = value => events.push(value);

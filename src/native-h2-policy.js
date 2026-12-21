@@ -6,10 +6,12 @@ export function canOpenStream({ peerLimit, active, live, originActive, originLiv
     originLive < limits.maxStreams - limits.finiteReserve));
 }
 
-export function nextRequest(queue, state, limits) {
-  // FIFO among eligible requests. Only bypass a subscription when the
-  // remaining capacity is reserved for finite work.
-  if (!queue.length || !canOpenStream(state, false, limits)) return -1;
-  if (canOpenStream(state, true, limits)) return 0;
-  return queue.findIndex(request => !request.longLived);
+// The first eligible waiter takes precedence over a new request. An
+// ordered finite subset avoids searching through blocked subscriptions.
+export function nextRequest({ queue, finite }, state, limits, arriving) {
+  if (!canOpenStream(state, false, limits)) return;
+  const liveAllowed = canOpenStream(state, true, limits);
+  const eligible = liveAllowed ? queue : finite;
+  if (eligible.size) return eligible.values().next().value;
+  if (liveAllowed || !arriving?.longLived) return arriving;
 }

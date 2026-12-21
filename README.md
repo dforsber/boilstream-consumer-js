@@ -292,11 +292,15 @@ truncated responses and error resets still fail. The transport never retries
 the request: callers must validate the server's full non-admission contract
 before deciding whether a write can be attempted again.
 
-Defaults bound each origin to 64 retained responses, with one slot reserved for
-finite discovery/ingestion; the pool holds at most 8 origins and 64 pending
-requests (8 MiB of queued byte bodies). Queue/connection/response-header setup
-has a 10-second deadline; idle sessions and unread bodies expire after 30 seconds.
-Bodies retain admission until consumed or cancelled, even after END_STREAM.
+By default each origin retains up to 64 responses and reserves one slot for
+finite work such as discovery and ingestion. The pool supports eight origins
+and 64 waiting requests. A ready stream can start immediately even when the
+waiting queue is full. Older eligible requests go first. Buffered request
+bodies are limited to 8 MiB each and 8 MiB total while queued. Stream larger
+bodies within the configured upload limit. Queue, connection and response
+header setup share a 10-second deadline. Idle sessions and unread bodies
+expire after 30 seconds. A slot is released only after the body is consumed
+or cancelled and the stream closes.
 
 The native H2 transport negotiates quiet binary V3 delivery with a compatible
 live consumer. Both ends must send `x-boilstream-quiet: 1`. After live readiness,

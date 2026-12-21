@@ -4,8 +4,10 @@ import { PassThrough } from 'node:stream';
 const requestTiming = channel('boilstream.http2.request');
 let nextTimingId = 0;
 function mark(task, phase, extra = {}) {
-  if (task.timing) requestTiming.publish({ id: task.timing.id, phase,
-    elapsedMs: performance.now() - task.timing.started, ...extra });
+  if (!task.timing) return;
+  const event = { id: task.timing.id, phase, elapsedMs: performance.now() - task.timing.started, ...extra };
+  // Capture timing inline, but never let a subscriber reenter half-finished admission.
+  queueMicrotask(() => requestTiming.publish(event));
 }
 import { canonicalHttpsOrigin, trustedOwnerOrigin } from './stream-routing.js';
 import { BINARY_CONTENT_TYPE, QUIET_H2 } from './binary-frame.js';
@@ -48,8 +50,7 @@ export function createHttp2Fetch(options = {}) {
   const counters = { sessionsCreated: 0, sessionsClosed: 0, streamsCreated: 0,
     streamsReleased: 0, goaways: 0, connectionErrors: 0, refusals: 0, resets: 0, stalledReaders: 0 };
   const refuse = code => { counters.refusals++; return failure(code); };
-  let closed = false, pendingBytes = 0;
-  const pendingCount = () => [...origins.values()].reduce((sum, entry) => sum + entry.queue.length, 0);
+  let closed = false, pending = 0, pendingBytes = 0;
   const stats = () => {
     let connecting = 0, accepting = 0, draining = 0;
     for (const holder of sessions) {
@@ -59,21 +60,22 @@ export function createHttp2Fetch(options = {}) {
     }
     return { origins: origins.size, sessions: sessions.size, connecting, accepting, draining,
       active: [...origins.values()].reduce((sum, entry) => sum + entry.active, 0),
-      pending: pendingCount(), counters: { ...counters } };
+      pending, counters: { ...counters } };
   };
 
   function removeQueued(entry, task) {
-    const index = entry.queue.indexOf(task);
-    if (index >= 0) { entry.queue.splice(index, 1); pendingBytes -= task.bytes; }
+    if (!entry.queue.delete(task)) return;
+    if (!task.longLived) entry.finite.delete(task);
+    pending--; pendingBytes -= task.bytes;
   }
   function rejectQueued(entry, error) {
-    for (const task of [...entry.queue]) task.cancel(error);
+    for (const task of entry.queue) task.cancel(error);
   }
   function idle(entry) {
     clearTimeout(entry.idle);
-    if (closed || entry.active || entry.queue.length || origins.get(entry.origin) !== entry) return;
+    if (closed || entry.active || entry.queue.size || origins.get(entry.origin) !== entry) return;
     entry.idle = setTimeout(() => {
-      if (entry.active || entry.queue.length) return;
+      if (entry.active || entry.queue.size) return;
       origins.delete(entry.origin);
       for (const holder of entry.sessions) holder.session.destroy();
     }, limits.idleTimeoutMs);
@@ -108,7 +110,7 @@ export function createHttp2Fetch(options = {}) {
       // Only self-contained requests may move to another transport. Never
       // transfer a connection-local authority or open a socket for stale work.
       if (holder.bound) {
-        for (const task of [...entry.queue]) {
+        for (const task of entry.queue) {
           if (task.bound === holder.bound) task.cancel(failure('connection_retired'));
         }
       }
@@ -131,18 +133,22 @@ export function createHttp2Fetch(options = {}) {
     });
     return holder;
   }
-  function pump(entry) {
-    if (closed || origins.get(entry.origin) !== entry || !entry.queue.length) return;
-    let holder = entry.current;
-    if (!holder) holder = newSession(entry);
+  function next(entry, arriving) {
+    const holder = entry.current;
     if (!holder?.connected || holder.draining || holder.session.closed || holder.session.destroyed) return;
-    for (;;) {
-      const index = nextRequest(entry.queue, { peerLimit: holder.peerLimit, active: holder.active,
-        live: holder.live, originActive: entry.active, originLive: entry.live }, limits);
-      if (index < 0) break;
-      const task = entry.queue[index]; removeQueued(entry, task);
-      if (task.bound && task.bound !== holder.bound) task.cancel(failure('connection_retired'));
-      else start(entry, holder, task);
+    return nextRequest(entry, { peerLimit: holder.peerLimit, active: holder.active,
+      live: holder.live, originActive: entry.active, originLive: entry.live }, limits, arriving);
+  }
+
+  function pump(entry) {
+    if (closed || origins.get(entry.origin) !== entry || !entry.queue.size) return;
+    if (!entry.current) newSession(entry);
+    while (entry.queue.size) {
+      const task = next(entry);
+      if (!task) return;
+      removeQueued(entry, task);
+      if (task.bound && task.bound !== entry.current.bound) task.cancel(failure('connection_retired'));
+      else start(entry, entry.current, task);
     }
   }
 
@@ -296,13 +302,13 @@ export function createHttp2Fetch(options = {}) {
     let entry = origins.get(origin);
     if (!entry) {
       if (origins.size >= limits.maxOrigins) {
-        const idleEntry = [...origins.values()].find(value => value.active === 0 && value.queue.length === 0);
+        const idleEntry = [...origins.values()].find(value => value.active === 0 && value.queue.size === 0);
         if (!idleEntry) throw refuse('origin_limit');
         clearTimeout(idleEntry.idle); origins.delete(idleEntry.origin);
         for (const holder of idleEntry.sessions) holder.session.destroy();
       }
       if (sessions.size >= limits.maxOrigins * 2) throw refuse('origin_limit');
-      entry = { origin, current: null, sessions: new Set(), queue: [], active: 0, live: 0, idle: undefined };
+      entry = { origin, current: null, sessions: new Set(), queue: new Set(), finite: new Set(), active: 0, live: 0, idle: undefined };
       origins.set(origin, entry);
     }
     return entry;
@@ -394,18 +400,24 @@ export function createHttp2Fetch(options = {}) {
     let headerBytes = outgoing[':path'].length;
     for (const [key, value] of headers) { if (key.startsWith(':')) throw failure('invalid_headers'); outgoing[key] = value; headerBytes += key.length + value.length; }
     if (headerBytes > 16384) throw failure('header_limit');
-    if (pendingCount() >= limits.maxPending || pendingBytes + bytes > limits.maxPendingBytes) throw refuse('queue_full');
-    const entry = bound ? origins.get(url.origin) : entryFor(url.origin);
+    const task = { headers: outgoing, body, bytes, signal, bound,
+      longLived: method === 'GET' && (url.pathname === '/stream/v3' || (url.pathname !== '/stream/snapshot' && headers.get('accept') === 'text/event-stream')) };
+    let entry = origins.get(url.origin);
     if (bound && (entry?.current?.bound !== bound || entry.current.draining ||
         entry.current.session.closed || entry.current.session.destroyed)) throw failure('connection_retired');
+    // Charge only requests that actually wait. A full subscription queue
+    // must not consume the finite reserve on this or another ready owner.
+    const immediate = entry && next(entry, task) === task;
+    if (bytes > limits.maxPendingBytes ||
+        (!immediate && (pending >= limits.maxPending || pendingBytes + bytes > limits.maxPendingBytes))) throw refuse('queue_full');
+    entry ??= entryFor(url.origin);
     clearTimeout(entry.idle);
     return new Promise((resolve, reject) => {
-      const task = { headers: outgoing, body, bytes, signal, resolve, reject, bound,
-        longLived: method === 'GET' && (url.pathname === '/stream/v3' || (url.pathname !== '/stream/snapshot' && headers.get('accept') === 'text/event-stream')) };
+      task.resolve = resolve; task.reject = reject;
       if (requestTiming.hasSubscribers && method === 'POST') {
         task.timing = { id: ++nextTimingId, started: performance.now() };
         mark(task, 'queued', { connected: Boolean(entry.current?.connected),
-          peerLimit: entry.current?.peerLimit ?? null, active: entry.active, pending: entry.queue.length });
+          peerLimit: entry.current?.peerLimit ?? null, active: entry.active, pending: entry.queue.size });
       }
       task.cancel = error => {
         removeQueued(entry, task); clearTimeout(task.timer);
@@ -414,7 +426,10 @@ export function createHttp2Fetch(options = {}) {
       task.aborted = () => task.cancel(abortError());
       signal?.addEventListener('abort', task.aborted, { once: true });
       task.timer = setTimeout(() => task.cancel(failure('request_timeout')), limits.requestTimeoutMs);
-      entry.queue.push(task); pendingBytes += bytes;
+      if (immediate) return start(entry, entry.current, task);
+      entry.queue.add(task);
+      if (!task.longLived) entry.finite.add(task);
+      pending++; pendingBytes += bytes;
       pump(entry);
     });
   }
