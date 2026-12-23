@@ -210,3 +210,19 @@ test('cache work belongs to one admitted tail and cannot publish after reconnect
   assert.deepEqual(painted, [2]);
   assert.ok(admissions.every(s => s.aborted));
 });
+
+test('governed ready exposes only a valid optional changes-through receipt', async () => {
+  const cut = 'g1r.' + 'A'.repeat(5918);
+  for (const [header, expected] of [[cut, cut], [null, undefined], [batch, undefined]]) {
+    let client;
+    client = new BoilStreamLiveConsumer('https://owner.invalid/stream/v3', options({
+      fetch: async () => {
+        const r = response([events[0]]);
+        if (header) r.headers.set('X-BoilStream-Changes-Through', header);
+        return r;
+      },
+      onLiveStart(info) { assert.equal(info.changesThrough, expected); client.close(); },
+    }));
+    await client.run();
+  }
+});

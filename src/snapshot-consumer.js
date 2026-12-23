@@ -464,7 +464,9 @@ export class BoilStreamSnapshotConsumer {
               // A quiet tail sends no schema until the first visible batch.
               // Only an installed companion snapshot counts as recovery here.
               let applied = false;
+              const through = response.headers.get('x-boilstream-changes-through');
               await this.#callback('onLiveStart', { cursor: id, previousCursor: this.#cursor,
+                ...(privateLive && privateReplayCursorValid(through) && { changesThrough: through }),
                 ...(this.#routing && { ownerOrigin }),
                 historyIncluded: false, signal,
                 markSnapshotApplied: () => {

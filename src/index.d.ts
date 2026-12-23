@@ -89,6 +89,8 @@ interface LiveCallbacks extends Omit<SnapshotConsumerOptions, 'getToken' | 'owne
     historyIncluded: false;
     /** Ends with this admission, including before a reconnect. Guard background cache work with it. */
     signal: AbortSignal;
+    /** Optional finite upper publication cut for a companion governed changes read. */
+    changesThrough?: ReplayCursor;
     /** Admitted origin when using ownerRouting. May seed this admission's companion snapshot. */
     ownerOrigin?: string;
     /** Report a successfully installed companion snapshot for this tail attempt.
