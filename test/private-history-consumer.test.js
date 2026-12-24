@@ -165,3 +165,60 @@ test('coverage reuses only the in-progress snapshot cut and rediscovers on 421',
   const probe = seed + '/stream/owner', compare = owner + '/stream/coverage';
   assert.deepEqual(calls, [probe, owner + '/stream/snapshot', compare, probe, compare, probe, compare, probe, compare]);
 });
+
+test('finite delta requires the exact owner and an explicit private version, v1 replaces', async () => {
+  for (const format of ['binary', 'sse']) for (const version of ['1-delta','1']) {
+    const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', options({
+      format, snapshotAfter: { owner: 'https://owner.invalid', cursor: next },
+      fetch: async (_url, init) => {
+        assert.equal(new Headers(init.headers).get('x-boilstream-snapshot-after'), next);
+        const r = response(events, format);
+        r.headers.set(format === 'binary' ? 'x-boilstream-stream-version' : 'x-boilstream-sse-version', version);
+        return r;
+      },
+      onSnapshotStart(info) { assert.equal(info.after, version === '1-delta' ? next : undefined); },
+      onSnapshotComplete(cursor) { assert.equal(cursor, cut); },
+    }));
+    await client.run();
+    assert.equal(client.cursor, cut);
+  }
+});
+test('refuses unsolicited deltas and never offers a cut to another owner', async () => {
+  for (const owner of [undefined, 'https://other.invalid']) {
+    let started = false;
+    const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', options({
+      snapshotAfter: owner && { owner, cursor: next },
+      fetch: async (_url, init) => {
+        assert.equal(new Headers(init.headers).has('x-boilstream-snapshot-after'), false);
+        const r = response(events);
+        r.headers.set('x-boilstream-stream-version','1-delta');
+        return r;
+      },
+      onSnapshotStart() { started = true; },
+    }));
+    await assert.rejects(client.run());
+    assert.equal(started, false);
+    assert.equal(client.cursor, undefined);
+  }
+});
+
+test('an interrupted delta stages nothing on retry, even after a complete batch', async () => {
+  const calls = [];
+  let attempt = 0;
+  const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', options({
+    maxRetries: 1, retryMinMs: 1, retryMaxMs: 1,
+    snapshotAfter: { owner: 'https://owner.invalid', cursor: next },
+    fetch: async (_url, init) => {
+      const first = attempt++ === 0;
+      assert.equal(new Headers(init.headers).get('x-boilstream-snapshot-after'), first ? next : null);
+      const r = response(first ? events.slice(0, 2) : events);
+      if (first) r.headers.set('x-boilstream-stream-version', '1-delta');
+      return r;
+    },
+    onSnapshotStart({ after }) { calls.push(after === next ? 'merge' : 'replace'); },
+    onSnapshotDiscard() { calls.push('discard'); },
+    onSnapshotComplete() { calls.push('commit'); }
+  }));
+  await client.run();
+  assert.deepEqual(calls, ['merge', 'discard', 'replace', 'commit']);
+});

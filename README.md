@@ -124,6 +124,17 @@ member. Keep that upstream typing limitation visible when upgrading the decoder.
 
 ## Finite snapshots
 
+For a complete saved projection, pass `snapshotAfter` with its exact `owner`
+origin and sealed `cursor`. The client sends `X-BoilStream-Snapshot-After`
+only to that owner. Stage a copy of the saved state **only** when
+`onSnapshotStart` returns the exact `after` value (private version `1-delta`).
+Apply changes including tombstones, then commit the state and new cut together
+on completion. An ordinary v1 response always replaces the saved projection,
+including on older servers or incompatible policies. Interrupted deltas are
+discarded. The retry requests a full snapshot. Never use a live arrival marker
+or an incomplete display page as the base.
+
+
 `BoilStreamSnapshotConsumer` requires `/stream/snapshot`. Binary Arrow uses
 `Accept: application/vnd.boilstream.arrow-stream` and `x-boilstream-stream-version: 1`.
 For SSE, use `format: 'sse'` and expect `x-boilstream-sse-version: 1`.

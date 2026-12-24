@@ -37,7 +37,10 @@ export interface SnapshotConsumerOptions {
   /** An admitted stream ended unexpectedly. Silent on completion or close. */
   onTransportLost?: () => void;
   getToken: (context: { signal: AbortSignal; unauthorized: boolean }) => string | Promise<string>;
-  onSnapshotStart: (context: { signal: AbortSignal; governed?: boolean }) => void | Promise<void>;
+  /** Complete saved projection from this owner. Stage from the saved base only
+   * when onSnapshotStart returns its exact cut. Otherwise replace the view. */
+  snapshotAfter?: { owner: string; cursor: ReplayCursor };
+  onSnapshotStart: (context: { signal: AbortSignal; governed?: boolean; after?: ReplayCursor }) => void | Promise<void>;
   onSnapshot: (table: Table, context: ArrowBatchContext) => void | Promise<void>;
   /** Atomically activate the staged state and persist this cursor. */
   onSnapshotComplete: (cursor: ReplayCursor, context: { signal: AbortSignal; liveIdentity?: LiveCursor; governed?: boolean }) => void | Promise<void>;
@@ -79,7 +82,7 @@ export interface LiveBinding {
   topic: number;
 }
 interface LiveCallbacks extends Omit<SnapshotConsumerOptions, 'getToken' | 'ownerRouting' |
-  'mode' | 'onSnapshotStart' | 'onSnapshot' | 'onSnapshotComplete' | 'onSnapshotDiscard'> {
+  'mode' | 'snapshotAfter' | 'onSnapshotStart' | 'onSnapshot' | 'onSnapshotComplete' | 'onSnapshotDiscard'> {
   mode?: 'live';
   cursor?: LiveCursor;
   serverTiming?: boolean;

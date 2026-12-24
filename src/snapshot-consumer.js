@@ -138,6 +138,11 @@ export class BoilStreamSnapshotConsumer {
     };
     const o = this.#options;
     if (!['snapshot', 'live'].includes(o.mode)) fail('invalid_mode');
+    if (o.snapshotAfter !== undefined) {
+      if (o.mode !== 'snapshot' || !privateReplayCursorValid(o.snapshotAfter?.cursor) ||
+          typeof o.snapshotAfter.owner !== 'string') fail('invalid_options');
+      o.snapshotAfter = { owner: o.snapshotAfter.owner, cursor: o.snapshotAfter.cursor };
+    }
     if (!['binary', 'sse'].includes(o.format) || !positive(o.maxArrowBytes, 16 * 1024 * 1024) || o.maxArrowBytes < 16) fail('invalid_limits');
     if (o.serverTiming !== undefined && typeof o.serverTiming !== 'boolean') fail('invalid_limits');
     if (o.getResumeCursor !== undefined) fail('invalid_options');
@@ -370,6 +375,8 @@ export class BoilStreamSnapshotConsumer {
         this.#cursor = undefined;
         this.#schema = null;
       }
+      const after = o.snapshotAfter?.owner === ownerOrigin ? o.snapshotAfter.cursor : undefined;
+      if (after) headers['X-BoilStream-Snapshot-After'] = after;
       if (this.#cursor !== undefined) headers['Last-Event-ID'] = this.#cursor;
       if (liveMode && this.#handover) headers['X-BoilStream-Handover'] = '1';
       if (o.serverTiming) headers['X-BoilStream-Timing'] = '1';
@@ -380,11 +387,17 @@ export class BoilStreamSnapshotConsumer {
       if (response.status === 401) this.#reauthenticateStream = true;
       else if (response.status === 200 || response.status === 421) this.#reauthenticateStream = false;
       this.#checkResponse(response);
-      if (response.headers.get(binary ? BINARY_VERSION_HEADER : 'x-boilstream-sse-version') !== (liveMode ? '3' : '1') ||
+      const version = response.headers.get(binary ? BINARY_VERSION_HEADER : 'x-boilstream-sse-version');
+      const delta = version === '1-delta' && !!after;
+      if ((!delta && version !== (liveMode ? '3' : '1')) ||
           response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== (binary ? BINARY_CONTENT_TYPE : 'text/event-stream') || !response.body) fail('protocol_mismatch');
       const historyIdentity = response.headers.get('x-boilstream-live-identity') ?? undefined;
       if (historyIdentity !== undefined && !liveReadyValid(historyIdentity)) fail('invalid_cursor');
       const privateHistory = !liveMode && historyIdentity?.startsWith('g1i.') === true;
+      if (delta && !privateHistory) fail('protocol_mismatch');
+      // A retry after an interrupted delta must be a complete replacement.
+      // No provisional batch is evidence of coverage.
+      if (!liveMode) o.snapshotAfter = undefined;
       const cursorValid = liveMode ? liveCursorValid : privateHistory ? privateReplayCursorValid : rawReplayCursorValid;
       const negotiated = liveMode && this.#handover && response.headers.get('x-boilstream-handover') === '1';
       if (liveMode) this.#admittedOwner = ownerOrigin;
@@ -397,7 +410,8 @@ export class BoilStreamSnapshotConsumer {
       let stage = liveMode ? 'live-ready' : 'schema', timing, liveIdentity, privateLive = false;
       if (!liveMode && this.#cursor === undefined) {
         this.#provisional = true;
-        await this.#callback('onSnapshotStart', { signal: this.#controller.signal, governed: privateHistory });
+        await this.#callback('onSnapshotStart', { signal: this.#controller.signal, governed: privateHistory,
+          ...(delta && { after }) });
       }
       const queue = [];
       let queuedChars = 0;
