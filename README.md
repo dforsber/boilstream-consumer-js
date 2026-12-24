@@ -132,8 +132,8 @@ Apply changes including tombstones, then commit the state and new cut together
 on completion. An ordinary v1 response always replaces the saved projection,
 including on older servers or incompatible policies. Interrupted deltas are
 discarded. The retry requests a full snapshot. Never use a live arrival marker
-or an incomplete display page as the base.
-
+or an incomplete display page as the base. With owner routing, save the
+`ownerOrigin` supplied at completion, since discovery can move a finite read.
 
 `BoilStreamSnapshotConsumer` requires `/stream/snapshot`. Binary Arrow uses
 `Accept: application/vnd.boilstream.arrow-stream` and `x-boilstream-stream-version: 1`.

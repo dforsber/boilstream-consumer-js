@@ -43,7 +43,7 @@ export interface SnapshotConsumerOptions {
   onSnapshotStart: (context: { signal: AbortSignal; governed?: boolean; after?: ReplayCursor }) => void | Promise<void>;
   onSnapshot: (table: Table, context: ArrowBatchContext) => void | Promise<void>;
   /** Atomically activate the staged state and persist this cursor. */
-  onSnapshotComplete: (cursor: ReplayCursor, context: { signal: AbortSignal; liveIdentity?: LiveCursor; governed?: boolean }) => void | Promise<void>;
+  onSnapshotComplete: (cursor: ReplayCursor, context: { signal: AbortSignal; liveIdentity?: LiveCursor; governed?: boolean; ownerOrigin?: string }) => void | Promise<void>;
   onSnapshotDiscard: () => void | Promise<void>;
   /** Invalidate on authority/protocol/application failure, not transport retry exhaustion. */
   onRefreshRequired: (details: RefreshRequired) => void | Promise<void>;

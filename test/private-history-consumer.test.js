@@ -170,6 +170,7 @@ test('finite delta requires the exact owner and an explicit private version, v1 
   for (const format of ['binary', 'sse']) for (const version of ['1-delta','1']) {
     const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', options({
       format, snapshotAfter: { owner: 'https://owner.invalid', cursor: next },
+      ownerRouting: { allowedOrigins: ['https://owner.invalid'], initialOwner: 'https://owner.invalid' },
       fetch: async (_url, init) => {
         assert.equal(new Headers(init.headers).get('x-boilstream-snapshot-after'), next);
         const r = response(events, format);
@@ -177,7 +178,10 @@ test('finite delta requires the exact owner and an explicit private version, v1 
         return r;
       },
       onSnapshotStart(info) { assert.equal(info.after, version === '1-delta' ? next : undefined); },
-      onSnapshotComplete(cursor) { assert.equal(cursor, cut); },
+      onSnapshotComplete(cursor, {ownerOrigin}) {
+        assert.equal(cursor, cut);
+        assert.equal(ownerOrigin, 'https://owner.invalid');
+      },
     }));
     await client.run();
     assert.equal(client.cursor, cut);

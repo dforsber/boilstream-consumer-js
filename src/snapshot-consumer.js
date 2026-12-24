@@ -525,7 +525,8 @@ export class BoilStreamSnapshotConsumer {
               if (this.#controller.signal.aborted) return;
               if (privateHistory && this.#routing) this.#coverageCut = id;
               try {
-                await this.#callback('onSnapshotComplete', id, { signal: this.#controller.signal, liveIdentity: historyIdentity, governed: privateHistory });
+                await this.#callback('onSnapshotComplete', id, { signal: this.#controller.signal, liveIdentity: historyIdentity,
+                  governed: privateHistory, ...(this.#routing && { ownerOrigin }) });
               } finally { this.#coverageCut = undefined; }
               this.#cursor = id;
               this.#provisional = false;
