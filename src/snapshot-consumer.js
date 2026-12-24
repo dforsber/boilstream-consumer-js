@@ -464,7 +464,12 @@ export class BoilStreamSnapshotConsumer {
               }
               continue;
             }
-            if (kind === 'refresh-required') fail('refresh_required');
+            if (kind === 'refresh-required') {
+              // Retention can move between admission and capture. The cut was
+              // consumed above. Only a fresh authorized read may replace it.
+              if (delta) throw new Retry(false, retryDelay);
+              fail('refresh_required');
+            }
             if (kind === 'live-ready') {
               if (!liveMode || stage !== 'live-ready' || !liveReadyValid(id) || data !== '{}') fail('invalid_control');
               privateLive = id.startsWith('g1i.');

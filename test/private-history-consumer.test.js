@@ -226,3 +226,28 @@ test('an interrupted delta stages nothing on retry, even after a complete batch'
   await client.run();
   assert.deepEqual(calls, ['merge', 'discard', 'replace', 'commit']);
 });
+
+test('a retained-window reset drops the base once, a second refresh still fails closed', async () => {
+  for (const resetAgain of [false, true]) {
+    const calls = [];
+    let request = 0;
+    const client = new BoilStreamSnapshotConsumer('https://owner.invalid/stream/snapshot', options({
+      maxRetries: 3, retryMinMs: 1, retryMaxMs: 1,
+      snapshotAfter: { owner: 'https://owner.invalid', cursor: next },
+      fetch: async (_url, init) => {
+        const first = request++ === 0;
+        assert.equal(new Headers(init.headers).get('x-boilstream-snapshot-after'), first ? next : null);
+        const r = response(first || resetAgain ? [['refresh-required']] : events);
+        if (first) r.headers.set('x-boilstream-stream-version', '1-delta');
+        return r;
+      },
+      onSnapshotStart({ after }) { calls.push(after ? 'merge' : 'replace'); },
+      onSnapshotDiscard() { calls.push('discard'); },
+      onSnapshotComplete() { calls.push('complete'); },
+    }));
+    if (resetAgain) await assert.rejects(client.run(), { code: 'refresh_required' });
+    else await client.run();
+    assert.deepEqual(calls, ['merge', 'discard', 'replace', resetAgain ? 'discard' : 'complete']);
+    assert.equal(client.cursor, resetAgain ? undefined : cut);
+  }
+});
