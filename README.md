@@ -431,3 +431,17 @@ incarnation cannot establish overlap coverage. Start a fresh view on a runtime
 reset. Arbitrary SQL query results need application-defined keys or full-view
 replacement; they do not supply this coverage proof. No history request or merge
 blocks live delivery unless the application's own callback waits for it.
+
+## Stream capacity
+
+A structured 429 refusal with `accepted: false` stops the affected reader
+with a stable `StreamError.code`. Its last committed view remains valid.
+`continuousReader` leaves the decision to reopen to the application.
+
+- `producer_context_limit` means this connection cannot retain another binding.
+  Keep healthy streams open. Use a transport with capacity for the new reader.
+- `stream_user_limit` applies across connections for the same account on the
+  serving node. Release an unneeded subscription before reopening the reader.
+  Another connection alone cannot help.
+
+Other 429s use the existing bounded retry policy and server delay hints.

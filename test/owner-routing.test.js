@@ -308,3 +308,48 @@ test('429 respects the retry floor and budget without credential refresh or chan
   assert.ok(attempts[1] - attempts[0] >= 38);
   assert.equal(client.cursor, marker);
 });
+
+import { continuousReader } from '../src/recovery.js';
+for (const code of ['producer_context_limit', 'stream_user_limit']) {
+  test(code + ' stops continuous retry without invalidating the admitted history', {timeout: 2000}, async () => {
+    let discovery = 0, opens = 0, resets = 0, exhausted = 0;
+    const make = () => new BoilStreamSnapshotConsumer(seed, options({
+      maxRetries: 2,
+      onRefreshRequired() { resets++; },
+      fetch: async url => {
+        if (url.endsWith('/owner')) { discovery++; return route(owner); }
+        opens++;
+        return Response.json({code, accepted:false, error:'sensitive server detail'}, {status:429});
+      }
+    }));
+    const reader = continuousReader(make, {onExhausted() { exhausted++; reader.close(); }});
+    await assert.rejects(reader.run(), e => e.code === code && !e.message.includes('sensitive'));
+    assert.deepEqual({discovery, opens, resets, exhausted}, {discovery:1, opens:1, resets:0, exhausted:0});
+  });
+}
+
+test('quota classification needs the exact bounded pre-admission reply; other 429s still back off', async () => {
+  for (const body of [
+    {code:'stream_user_limit', accepted:true}, {code:'stream_user_limit'},
+    {code:'other', accepted:false}, {code:'producer_context_limit', accepted:false, detail:'x'.repeat(4096)},
+  ]) {
+    let attempts = 0;
+    const reader = new BoilStreamSnapshotConsumer(seed, options({
+      maxRetries:1, ownerRouting:undefined,
+      fetch: async () => { attempts++; return Response.json(body, {status:429}); }
+    }));
+    await assert.rejects(reader.run(), {code:'retry_exhausted'});
+    assert.equal(attempts, 2);
+  }
+});
+
+test('stalled 429 body is cancelled without leaking a connection', {timeout:2000}, async () => {
+  let cancelled = 0;
+  const reader = new BoilStreamSnapshotConsumer(seed, options({
+    maxRetries:0, ownerRouting:undefined, ioTimeoutMs:30,
+    fetch: async () => new Response(new ReadableStream({cancel(){ cancelled++; }}),
+      {status:429, headers:{'content-type':'application/json'}})
+  }));
+  await assert.rejects(reader.run(), {code:'retry_exhausted'});
+  assert.equal(cancelled, 1);
+});

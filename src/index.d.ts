@@ -127,7 +127,8 @@ export declare class BoilStreamSnapshotConsumer {
    * Preserves order/duplicates. Uses the same authentication, routing and lifetime.
    * Failure returns no partial answer; this never changes the applied stream cursor. */
   compareCoverage(history: ReplayCursor, live: readonly LiveCursor[]): Promise<boolean[]>;
-  /** Single use. retry_exhausted preserves the cursor and matching committed view for a new consumer. */
+  /** Single use. retry_exhausted, producer_context_limit and stream_user_limit preserve the committed view.
+   * Do not restart a quota refusal until the relevant connection or account has capacity. */
   run(): Promise<void>;
   /** Aborts network I/O; run waits for the current application callback to settle. */
   close(): void;

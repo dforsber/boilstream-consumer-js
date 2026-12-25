@@ -27,6 +27,21 @@ class Retry extends Error {
   }
 }
 const fail = code => { throw new StreamError(code); };
+const quotaRefusal = code => code === 'producer_context_limit' || code === 'stream_user_limit';
+
+// A permanent slot refusal cannot be cured by retrying the same reader.
+// Inspect only a bounded pre-admission reply. No server text escapes.
+async function checkQuota(response, controller, timeout) {
+  const timer = setTimeout(() => controller.abort(), Math.min(1000, timeout));
+  let reason;
+  try {
+    reason = JSON.parse(await finiteJson(response, controller, timeout, 4096, 'invalid_refusal'));
+  } catch {
+    // Older servers and intermediaries can return ordinary transient 429s.
+    return;
+  } finally { clearTimeout(timer); }
+  if (reason?.accepted === false && quotaRefusal(reason.code)) fail(reason.code);
+}
 const rawReplayCursorValid = value => typeof value === 'string' && value.length <= 8192 && /^r1\.[A-Za-z0-9_-]+$/.test(value);
 const positive = (value, max) => Number.isSafeInteger(value) && value > 0 && value <= max;
 const discardResponse = response => response?.body?.cancel();
@@ -199,7 +214,7 @@ export class BoilStreamSnapshotConsumer {
       // Transport exhaustion says nothing about the validity of applied data.
       // Every Retry already discarded provisional staging. A new consumer may
       // resume this cursor only alongside the matching committed application view.
-      if (error instanceof StreamError && error.code === 'retry_exhausted') {
+      if (error instanceof StreamError && (error.code === 'retry_exhausted' || quotaRefusal(error.code))) {
         if (this.#cursor === undefined) this.#schema = null;
         throw error;
       }
@@ -274,7 +289,7 @@ export class BoilStreamSnapshotConsumer {
           }), controller, o.ioTimeoutMs, discardResponse);
           if (response.status === 401) reauthenticate = true;
           else if (response.status === 200 || response.status === 421) reauthenticate = false;
-          this.#checkResponse(response);
+          if (response.status !== 200 || response.redirected) await this.#checkResponse(response, controller);
           const text = await finiteJson(response, controller, o.ioTimeoutMs, 32768, 'invalid_coverage');
           let result;
           try { result = JSON.parse(text); } catch { fail('invalid_coverage'); }
@@ -293,7 +308,7 @@ export class BoilStreamSnapshotConsumer {
     } finally { this.#comparing = false; }
   }
 
-  #checkResponse(response) {
+  async #checkResponse(response, controller) {
     if (response.redirected) fail('http_refused');
     switch (responseAction(response.status)) {
       case 'accept':
@@ -301,6 +316,7 @@ export class BoilStreamSnapshotConsumer {
       case 'reauthenticate':
         throw new Retry(true);
       case 'retry':
+        if (response.status === 429) await checkQuota(response, controller, this.#options.ioTimeoutMs);
         throw new Retry(false, retryDelayMs(
           response.headers.get('x-retry-after-ms'), response.headers.get('retry-after'), Date.now()));
       default: fail('http_refused');
@@ -321,7 +337,7 @@ export class BoilStreamSnapshotConsumer {
         method: 'GET', headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
         signal: controller.signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
       }), controller, o.ioTimeoutMs, discardResponse);
-      this.#checkResponse(response);
+      if (response.status !== 200 || response.redirected) await this.#checkResponse(response, controller);
       const text = await finiteJson(response, controller, o.ioTimeoutMs, 4096, 'invalid_owner_route');
       const endpoint = decodeOwnerRoute(text, this.#routing.trustedOrigins);
       if (!endpoint) fail('invalid_owner_route');
@@ -386,7 +402,7 @@ export class BoilStreamSnapshotConsumer {
       }), controller, o.ioTimeoutMs, discardResponse);
       if (response.status === 401) this.#reauthenticateStream = true;
       else if (response.status === 200 || response.status === 421) this.#reauthenticateStream = false;
-      this.#checkResponse(response);
+      if (response.status !== 200 || response.redirected) await this.#checkResponse(response, controller);
       const version = response.headers.get(binary ? BINARY_VERSION_HEADER : 'x-boilstream-sse-version');
       const delta = version === '1-delta' && !!after;
       if ((!delta && version !== (liveMode ? '3' : '1')) ||
